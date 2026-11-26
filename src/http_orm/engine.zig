@@ -144,6 +144,9 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                 .id_index = std.AutoHashMap(u64, usize).init(allocator),
             };
             errdefer {
+                // 修复：open 失败路径也要释放已加载行的字符串字段，否则整表泄漏。
+                // （load 成功、后续 initUniqueMaps/buildUniqueIndexes 失败时 rows 已填充）
+                for (self.rows.items) |row| freeStringFields(T, allocator, row);
                 self.rows.deinit(allocator);
                 self.id_index.deinit();
             }
@@ -289,12 +292,12 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
             for (parsed.value) |jrow| {
                 if (jrow != .object) continue;
                 var row = try jsonObjectToType(T, self.allocator, jrow.object);
+                // 修复：先注册 errdefer 再校验，validateRowFields 失败时也能释放本行
+                // 已 dup 的字符串（append 用 appendAssumeCapacity 不可失败，故 errdefer
+                // 前移不会与入列后的清理重复释放）。
+                errdefer freeStringFields(T, self.allocator, row);
                 // H-2/M-6：损坏数据文件里的 NaN/Inf、非法 UTF-8 在 open 阶段就报错。
                 try validateRowFields(T, row);
-                // 当前行尚未进入 self.rows：若本迭代后续失败（append OOM / 损坏
-                // 数据返回），errdefer 释放该行已 dup 的字符串，避免与外层 errdefer
-                // （只清理已入列行）冲突或泄漏。
-                errdefer freeStringFields(T, self.allocator, row);
 
                 // F-05.1：加载时按当前 schema 对齐（最低限度迁移执行器）。
                 // - 缺失字段：jsonObjectToType 已补成类型零值；若该列在当前
@@ -894,30 +897,32 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
             try self.lock();
             defer self.unlock();
 
-            // 修复 C2：释放所有行的字符串字段。
+            // M-4：先完整分配好新 maps（唯一可能失败的一步），再做清空/换入
+            // （均不可失败）。旧代码先清行、销毁旧索引，再 try initUniqueMaps；
+            // 后者 OOM 时行已清空但旧索引仍带陈旧键 → 后续 insert 误报重复、
+            // 状态不一致。现在 OOM 时整个表保持原状。
+            var new_field_maps: []std.StringHashMap(u64) = &.{};
+            var new_index_maps: []std.StringHashMap(u64) = &.{};
+            errdefer {
+                if (new_field_maps.len > 0) self.allocator.free(new_field_maps);
+                if (new_index_maps.len > 0) self.allocator.free(new_index_maps);
+            }
+            if (unique_field_count > 0) {
+                new_field_maps = try self.allocator.alloc(std.StringHashMap(u64), unique_field_count);
+                for (new_field_maps) |*m| m.* = .init(self.allocator);
+            }
+            if (unique_index_count > 0) {
+                new_index_maps = try self.allocator.alloc(std.StringHashMap(u64), unique_index_count);
+                for (new_index_maps) |*m| m.* = .init(self.allocator);
+            }
+
+            // 以下全部不可失败：释放行字符串、清行、换索引。
             for (self.rows.items) |row| {
                 freeStringFields(T, self.allocator, row);
             }
             self.rows.clearRetainingCapacity();
             self.id_index.clearRetainingCapacity();
-            // M-4：先完整分配好新 maps 再整体换入。旧代码先 destroy 再 try
-            // initUniqueMaps，后者 OOM 时行已清空、maps 为-empty 切片但
-            // unique_field_count>0 仍成立 → 后续 insert/checkUnique 越界 panic。
-            if (unique_field_count > 0 or unique_index_count > 0) {
-                var new_field_maps: []std.StringHashMap(u64) = &.{};
-                var new_index_maps: []std.StringHashMap(u64) = &.{};
-                errdefer {
-                    if (new_field_maps.len > 0) self.allocator.free(new_field_maps);
-                    if (new_index_maps.len > 0) self.allocator.free(new_index_maps);
-                }
-                if (unique_field_count > 0) {
-                    new_field_maps = try self.allocator.alloc(std.StringHashMap(u64), unique_field_count);
-                    for (new_field_maps) |*m| m.* = .init(self.allocator);
-                }
-                if (unique_index_count > 0) {
-                    new_index_maps = try self.allocator.alloc(std.StringHashMap(u64), unique_index_count);
-                    for (new_index_maps) |*m| m.* = .init(self.allocator);
-                }
+            if (new_field_maps.len > 0 or new_index_maps.len > 0) {
                 self.destroyUniqueMaps();
                 self.field_key_maps = new_field_maps;
                 self.index_key_maps = new_index_maps;

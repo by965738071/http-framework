@@ -248,7 +248,10 @@ pub const ConnectionRunner = struct {
             // 若 handler 通过 failWith 存入了 AppError，用其状态码渲染（避免
             // 静默 500 丢失业务错误细节）；否则回 500，避免 client 挂到超时。
             // 413（body_too_large）后强制关连接，防请求走私。
-            if (state.body_too_large) res.keep_alive = false;
+            // 修复：dispatch 出错后连接一定会关（run() 见 request_failed 即 break），
+            // 响应必须同步声明 `Connection: close`，否则客户端/反代按 keep-alive
+            // 复用连接却收到 FIN，后续请求全部失败。旧代码只对 413 置 false。
+            res.keep_alive = false;
             if (!res.sent) {
                 renderAppErrorOr500(&res, ctx.state.getUserData(http_app.AppError));
             }

@@ -170,17 +170,23 @@ pub const Trie = struct {
                 }
             }
         }
-        if (!already_registered) {
-            try self.registered.append(self.allocator, route.handler);
-        }
-        node.handlers.put(method, route);
-        node.has_any_handler = true;
+        // 修复：先做唯一可能失败的分配（pattern dupe），再做不可失败的状态提交。
+        // 旧顺序先 append/put 再 dupe，dupe OOM 时路由已进入 handlers/registered
+        // 却返回错误——调用方可能释放该 handler，与 registered 里同一值重复释放
+        // （double-free），节点还会处于「可派发但已报错」的半注册态。
         // P2-3：只在首次记录 pattern。同一节点上不同方法共享相同路径结构，
         // 但 :param 命名可能写法不同（/users/:id vs /users/:uid）。固定用首次，
         // 避免后续 insert 覆盖导致日志/指标聚合的 route_pattern 串台，并省一次 dupe。
-        if (node.pattern.len == 0) {
-            node.pattern = try alloc.dupe(u8, pattern);
+        const new_pattern: ?[]u8 = if (node.pattern.len == 0) try alloc.dupe(u8, pattern) else null;
+        errdefer if (new_pattern) |p| alloc.free(p);
+
+        if (!already_registered) {
+            try self.registered.append(self.allocator, route.handler);
         }
+        // 以下均不可失败：EnumMap.put 不返回错误，pattern 赋值是纯指针写入。
+        node.handlers.put(method, route);
+        node.has_any_handler = true;
+        if (new_pattern) |p| node.pattern = p;
     }
 
     /// 注册前的 pattern 段校验。

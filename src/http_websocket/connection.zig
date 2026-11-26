@@ -155,12 +155,25 @@ pub const WebSocket = struct {
     /// **flush 不是可选的**：self.writer 是带缓冲的 socket writer（生产里是 zio
     /// stream writer，默认 8KB 缓冲）。只 encode 不 flush 的话帧会一直卡在缓冲区，
     /// 对端在缓冲填满前收不到任何东西 —— echo/推送场景表现为「WebSocket 毫无反应」。
+    /// 获取发送锁（io 为 null 的无调度器单元测试场景下为 no-op）。
+    fn lockSend(self: *Self) void {
+        if (self.io) |io| self.send_mutex.lockUncancelable(io);
+    }
+
+    fn unlockSend(self: *Self) void {
+        if (self.io) |io| self.send_mutex.unlock(io);
+    }
+
     fn send(self: *Self, opcode: OpCode, payload: []const u8) !void {
         // 修复 M19：持锁发送，避免推送任务与 auto-pong 交错写同一 writer。
         // 只有真实 io（多任务并发）才有竞态；单元测试 io 为 null，不加锁。
-        if (self.io) |io| self.send_mutex.lockUncancelable(io);
-        defer if (self.io) |io| self.send_mutex.unlock(io);
+        self.lockSend();
+        defer self.unlockSend();
+        try self.sendLocked(opcode, payload);
+    }
 
+    /// 已持 send 锁时的发送实现（不重复加锁，避免自死锁）。
+    fn sendLocked(self: *Self, opcode: OpCode, payload: []const u8) !void {
         // L-48：关闭握手发起后禁止再发数据帧（控制帧 close 本身例外）。
         if (self.closed and opcode != .close) return error.ConnectionClosed;
 
@@ -198,10 +211,14 @@ pub const WebSocket = struct {
     /// 失败会把唯一一次 close 握手机会烧进幂等分支，客户端收不到任何 close
     /// 帧就断连（无握手关闭）。失败后上层可重试 close()。
     fn closeWithCode(self: *Self, code: u16) !void {
+        // 修复：closed 的检查与置位都在发送锁内，与 sendLocked 的读形成同步，
+        // 消除 send 线程与 close 线程对 closed 的数据竞争。
+        self.lockSend();
+        defer self.unlockSend();
         if (self.closed) return;
         var buf: [2]u8 = undefined;
         std.mem.writeInt(u16, &buf, code, .big);
-        try self.send(.close, &buf);
+        try self.sendLocked(.close, &buf);
         self.closed = true;
     }
 
@@ -220,6 +237,11 @@ pub const WebSocket = struct {
     /// 发送 close 帧。`code` 是 RFC §7.4 状态码，`reason` 是可读关闭原因。
     /// payload 格式：2 字节状态码（big endian）+ reason UTF-8。
     pub fn close(self: *Self, code: CloseCode, reason: []const u8) !void {
+        // 修复：closed 的检查/置位与 send 同锁，消除数据竞争。校验本身是纯读，
+        // 放在锁内也只是短暂持锁，无副作用。
+        self.lockSend();
+        defer self.unlockSend();
+
         if (self.closed) return; // 关闭握手已发起，幂等返回
 
         // 禁止把 1005/1006/1015 等保留码写到线路上（RFC §7.4.1）。
@@ -239,7 +261,33 @@ pub const WebSocket = struct {
         var buf: [125]u8 = undefined;
         std.mem.writeInt(u16, buf[0..2], @backingInt(code), .big);
         @memcpy(buf[2 .. 2 + reason.len], reason);
-        try self.send(.close, buf[0 .. 2 + reason.len]);
+        try self.sendLocked(.close, buf[0 .. 2 + reason.len]);
+        self.closed = true;
+    }
+
+    /// 收到对端 close 后回一个 close 帧（若尚未关闭）。closed 的检查/置位与
+    /// send 同锁，避免与并发 send() 竞争。
+    fn replyCloseFrame(self: *Self, peer_payload: []const u8) !void {
+        self.lockSend();
+        defer self.unlockSend();
+        if (self.closed) return;
+        // 用对方的 close code 回应（如果有 payload）。无 payload 时发空 close。
+        var reply_buf: [125]u8 = undefined;
+        var reply_len: usize = 0;
+        if (peer_payload.len >= 2) {
+            var reply_code = std.mem.readInt(u16, peer_payload[0..2], .big);
+            // RFC §7.4.1: 1005/1006/1015 等不得出现在线路上;
+            // 对方发了无效码则用 1002 protocol_error 回应，不直接回显。
+            if (!isValidCloseCode(reply_code)) reply_code = 1002;
+            std.mem.writeInt(u16, reply_buf[0..2], reply_code, .big);
+            const reason = peer_payload[2..];
+            const rlen = @min(reason.len, 123);
+            @memcpy(reply_buf[2 .. 2 + rlen], reason[0..rlen]);
+            reply_len = 2 + rlen;
+        }
+        // closed 在 send 成功后置位（原因同 closeWithCode）；send 失败留给上层
+        // close() 重试。返回的 ConnectionClosed 不变。
+        try self.sendLocked(.close, reply_buf[0..reply_len]);
         self.closed = true;
     }
 
@@ -304,26 +352,7 @@ pub const WebSocket = struct {
                         return self.protocolError();
                     }
                     // RFC §7.1.2: 收到 close 后应回一个 close（如果还没发过）。
-                    if (!self.closed) {
-                        // 用对方的 close code 回应（如果有 payload）。无 payload 时发空 close。
-                        var reply_buf: [125]u8 = undefined;
-                        var reply_len: usize = 0;
-                        if (f.payload.len >= 2) {
-                            var reply_code = std.mem.readInt(u16, f.payload[0..2], .big);
-                            // RFC §7.4.1: 1005/1006/1015 等不得出现在线路上;
-                            // 对方发了无效码则用 1002 protocol_error 回应，不直接回显。
-                            if (!isValidCloseCode(reply_code)) reply_code = 1002;
-                            std.mem.writeInt(u16, reply_buf[0..2], reply_code, .big);
-                            const reason = f.payload[2..];
-                            const rlen = @min(reason.len, 123);
-                            @memcpy(reply_buf[2 .. 2 + rlen], reason[0..rlen]);
-                            reply_len = 2 + rlen;
-                        }
-                        // closed 在 send 成功后置位（原因同 closeWithCode）；send
-                        // 失败留给上层 close() 重试。返回的 ConnectionClosed 不变。
-                        try self.send(.close, reply_buf[0..reply_len]);
-                        self.closed = true;
-                    }
+                    try self.replyCloseFrame(f.payload);
                     return error.ConnectionClosed;
                 },
                 .text, .binary => {

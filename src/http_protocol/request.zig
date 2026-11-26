@@ -74,6 +74,18 @@ pub const Request = struct {
         if (head.content_length != null and head.transfer_encoding != .none) {
             return error.ProtocolError;
         }
+        // 非 chunked 的 Transfer-Encoding（如 `Transfer-Encoding: gzip`）会被 std
+        // 解析成 `transfer_compression`，而 `transfer_encoding` 仍为 .none（见 std
+        // http/Server.zig 的 Head.parse）。此时 content_length 可能为 null、has_body
+        // 判为 false，请求体字节滞留连接缓冲被当成下一个请求解析 —— 反代后端即
+        // TE.CL 走私原语。RFC 9112 §6.1 要求对不认识的 transfer coding 回 501；
+        // 这里按协议错误直接拒绝并关连接。
+        // 注意：不能只看 `transfer_compression != .identity`——合法的
+        // `Content-Encoding: gzip` 请求体也会置该字段。仅当「存在 Transfer-Encoding
+        // 头但没解析出 chunked」时才拒。
+        if (head.transfer_encoding == .none and countHeader(original_head, "transfer-encoding") > 0) {
+            return error.ProtocolError;
+        }
         // 不允许 body 的方法（GET/HEAD/DELETE/…，std requestHasBody 的口径）。
         // RFC 9110 §8.3 承认 DELETE 的 body 可以有语义（ES 风格 DELETE+body 等
         // 真实客户端在用），旧实现一律 400 与生态冲突（Issue 5）。现按 nginx 式
@@ -655,6 +667,18 @@ test "Request.init rejects Content-Length + Transfer-Encoding coexistence" {
     // CL 读满会留下未消费的 chunk 字节 → init 层面直接 400。
     const head_text = "POST /up HTTP/1.1\r\n\r\n";
     var srv = fakeSrvReq(head_text, .POST, head_text[5..8], null, 5, .chunked);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.ProtocolError, Request.init(arena.allocator(), &srv));
+}
+
+test "Request.init rejects non-chunked Transfer-Encoding (TE smuggling)" {
+    // std 只识别 chunked：`Transfer-Encoding: gzip` 会被解析进 transfer_compression，
+    // 而 transfer_encoding 仍为 .none、content_length 为 null，has_body 判为 false
+    // → 请求体字节滞留连接缓冲，被当成下一个请求解析（反代后端的 TE.CL 走私原语）。
+    // RFC 9112 §6.1 要求对不认识的 transfer coding 拒绝，这里按协议错误处理。
+    const head_text = "POST /up HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n";
+    var srv = fakeSrvReq(head_text, .POST, head_text[5..8], null, null, .none);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectError(error.ProtocolError, Request.init(arena.allocator(), &srv));

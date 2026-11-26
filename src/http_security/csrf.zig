@@ -121,7 +121,14 @@ pub const CsrfMiddleware = struct {
         // M-13：会话绑定校验——token 必须是 <random>.<mac> 且 MAC 与当前
         // 会话值匹配；缺失会话 cookie 一律拒绝。
         if (self.isBindingMode()) {
-            if (!self.verifyBound(ctx.arena, cookie_token.?, submitted.?, self.sessionId(ctx).?)) {
+            // 修复：绑定模式下缺会话 cookie 时不能 `.?` 强解引用（旧代码会 panic，
+            // 攻击者只需去掉会话 cookie 即可让每个绑定模式请求崩溃）。
+            const session_id = self.sessionId(ctx) orelse {
+                _ = res.statusCode(.forbidden);
+                try res.text("CSRF token invalid for session");
+                return;
+            };
+            if (!self.verifyBound(ctx.arena, cookie_token.?, submitted.?, session_id)) {
                 _ = res.statusCode(.forbidden);
                 try res.text("CSRF token invalid for session");
                 return;

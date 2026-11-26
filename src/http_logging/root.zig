@@ -564,8 +564,10 @@ pub const Logger = struct {
     }
 
     /// 将已轮转的归档文件 gzip 压缩为 {src}.gz，并删除未压缩的原文件。
-    /// 由 log() 在释放日志锁后调用，避免阻塞其它日志写。
-    /// 返回错误，处置策略由调用方决定（log() 只打 stderr，不阻塞日志写）。
+    /// 由 log() 在**持日志锁期间**调用（见 rotate 中 M-10 说明）——压缩期间会
+    /// 短暂阻塞其它日志写，这是为避免锁外按路径名压缩与下一轮 shift rename
+    /// 交错删错归档而付出的代价。
+    /// 返回错误，处置策略由调用方决定（只打 stderr，不阻塞日志写）。
     fn compressToGzip(self: *Logger, src: []const u8) !void {
         const fc = self.config.file orelse return;
         const allocator = self.allocator;

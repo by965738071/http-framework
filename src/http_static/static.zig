@@ -506,7 +506,7 @@ pub const StaticFileServer = struct {
     /// M-12：TOCTOU 修复——先打开 fd，再对**已打开的 fd** 校验真实路径仍落在
     /// 根目录内；metadata 也来自同一个 fd（而不是再次按路径 stat/open）。
     /// macOS 用 F_GETPATH，Linux 用 /proc/self/fd/<fd>，其它平台退回路径校验。
-    fn isOpenedFileWithinRoot(self: *const StaticFileServer, io: std.Io, file: std.Io.File) bool {
+    fn isOpenedFileWithinRoot(self: *const StaticFileServer, io: std.Io, file: std.Io.File, path: []const u8) bool {
         var fd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const fd_len: usize = switch (builtin.os.tag) {
             .macos, .ios, .tvos, .watchos => blk: {
@@ -521,7 +521,9 @@ pub const StaticFileServer = struct {
                 const link = std.fmt.bufPrint(&link_buf, "/proc/self/fd/{d}", .{file.handle}) catch return false;
                 break :blk std.Io.Dir.cwd().readLink(io, link, &fd_buf) catch return false;
             },
-            else => return self.isResolvedPathWithinRoot(io, self.root_dir),
+            // 修复：旧代码用 `self.root_dir` 自比，isResolvedPathWithinRoot 恒返回
+            // true（TOCTOU 防护在非 mac/linux 平台上完全失效）。改用实际打开路径。
+            else => return self.isResolvedPathWithinRoot(io, path),
         };
         var root_buf: [std.fs.max_path_bytes]u8 = undefined;
         const root_n = std.Io.Dir.cwd().realPathFile(io, self.root_dir, &root_buf) catch return false;
@@ -534,7 +536,7 @@ pub const StaticFileServer = struct {
         const file = try std.Io.Dir.cwd().openFile(ctx.io, path, .{});
         errdefer file.close(ctx.io);
         const stat = try file.stat(ctx.io);
-        if (!self.isOpenedFileWithinRoot(ctx.io, file)) return error.AccessDenied;
+        if (!self.isOpenedFileWithinRoot(ctx.io, file, path)) return error.AccessDenied;
         return .{ .file = file, .stat = stat };
     }
 

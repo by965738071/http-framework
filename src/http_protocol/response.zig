@@ -217,13 +217,16 @@ pub const Response = struct {
             if (!self.sent) return; // 从未产生任何响应，不发（此时保留 cookies）
             break :blk "";
         };
+        // 修复：204/304/1xx 按 RFC 9110 不允许携带 body。中间件 replacePendingBody
+        // 或 handler 误写时在出口抑制，避免下游按内容长度解析错帧。
+        const wire_body: []const u8 = if (isNoBodyStatus(self.status)) "" else body;
         // P2-7：缓冲模式下，中间件在 next() 之后调用 setCookie 设的 cookie 也要
         // 进入最终响应。sendResponse/redirect/stream 各自只在提交那一刻 addCookies
         // 一次，晚于它们的 setCookie（典型是外层中间件在 next() 返回后）会被静默丢弃。
         try self.addCookiesToHeaders();
         self.pending_body = null;
         self.flushed = true;
-        try self.sink.respond(self.status, self.headers.items, body, self.keep_alive);
+        try self.sink.respond(self.status, self.headers.items, wire_body, self.keep_alive);
     }
 
     // ── 链式构建 ──────────────────────────────────────────────
@@ -444,6 +447,8 @@ pub const Response = struct {
     fn sendResponse(self: *Self, content: []const u8, content_type: []const u8) !void {
         if (self.sent) return error.AlreadyResponded;
         try self.addCookiesToHeaders();
+        // 修复：204/304/1xx 不允许 body，handler 误写时抑制。
+        const body: []const u8 = if (isNoBodyStatus(self.status)) "" else content;
         try self.appendHeaderIfAbsent("Content-Type", content_type);
         self.sent = true;
         if (self.buffered) {
@@ -454,13 +459,19 @@ pub const Response = struct {
             // （小 body 侥幸读到陈旧内存，大 body 页已归还内核 → EFAULT/WriteFailed）。
             // owned_strings 由 response.allocator（请求 arena）持有，flush 之后、
             // deinit 之时释放，生命周期正确。
-            self.pending_body = try self.dupeOwned(content);
+            self.pending_body = try self.dupeOwned(body);
             return;
         }
-        try self.sink.respond(self.status, self.headers.items, content, self.keep_alive);
+        try self.sink.respond(self.status, self.headers.items, body, self.keep_alive);
         // R3：直发已真正写入 sink，同步置 flushed——否则后续违规 setBuffered()
         // 会让 flush() 走 sent&&!pending 分支补发第二个响应（wire 双响应投毒）。
         self.flushed = true;
+    }
+
+    /// 204 No Content / 304 Not Modified / 1xx 按 RFC 9110 均不允许携带 body。
+    fn isNoBodyStatus(status: http.Status) bool {
+        const code = @backingInt(status);
+        return code == 204 or code == 304 or (code >= 100 and code < 200);
     }
 
     fn dupeOwned(self: *Self, s: []const u8) ![]const u8 {

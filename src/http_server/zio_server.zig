@@ -79,7 +79,8 @@ pub const Server = struct {
     /// （端口占用是最常见的启动失败），deinit 会对 undefined 的 fd 调 close()
     /// —— 关掉进程里任意一个句柄，或直接 UB。
     listener: ?Listener = null,
-    router: *const http_router.Router,
+    /// 可变化：`run()` 启动前需调 `router.seal()` 封锁路由表（M-7）。
+    router: *http_router.Router,
     lifecycle: http_app.Lifecycle,
     group: zio.Group,
     allocator: std.mem.Allocator,
@@ -90,7 +91,7 @@ pub const Server = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         config: http_app.Config,
-        router: *const http_router.Router,
+        router: *http_router.Router,
     ) !Server {
         if (!runtime_started) std.debug.panic(
             "framework.ZioServer (zio backend) must be paired with framework.runZio; " ++
@@ -152,6 +153,9 @@ pub const Server = struct {
         // setup() 是前置条件：漏调时 acceptLoop 会对 null 解引用 panic
         // （"unable to unwrap null"，病因不自解释）。显式报错好过 panic。
         if (self.listener == null) return error.NotSetup;
+        // M-7：监听/接受请求前封锁路由表。此后任何注册 API 在 Debug 下断言失败，
+        // 把「serve 后还在注册」这个与多线程 dispatch 数据竞争的编程错误暴露出来。
+        self.router.seal();
         var accept_group: zio.Group = .init;
         try accept_group.spawn(acceptLoop, .{self});
         // 无论从哪条路径退出（信号等待失败、wait 报错），在途任务都必须被取消并回收，

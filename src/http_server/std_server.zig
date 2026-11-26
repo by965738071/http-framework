@@ -83,7 +83,8 @@ pub const Server = struct {
     /// 若 setup 失败（端口占用最常见），deinit 对 undefined 的句柄调 close
     /// 会关掉进程里任意一个句柄或直接 UB（与 zio 版同一防护）。
     listener: ?Listener = null,
-    router: *const http_router.Router,
+    /// 可变化：`run()` 启动前需调 `router.seal()` 封锁路由表（M-7）。
+    router: *http_router.Router,
     lifecycle: http_app.Lifecycle,
     group: std.Io.Group,
     allocator: std.mem.Allocator,
@@ -95,7 +96,7 @@ pub const Server = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         config: http_app.Config,
-        router: *const http_router.Router,
+        router: *http_router.Router,
     ) !Server {
         return .{
             .io = io,
@@ -157,6 +158,8 @@ pub const Server = struct {
         // setup() 是前置条件：漏调时 acceptLoop 会对 null 解引用 panic
         // （"unable to unwrap null"，病因不自解释）。显式报错好过 panic。
         if (self.listener == null) return error.NotSetup;
+        // M-7：监听/接受请求前封锁路由表（与 zio 版同）。
+        self.router.seal();
         // 允许同进程内重启：清掉上一轮遗留的关机标志。
         shutdown_requested.store(false, .monotonic);
         installShutdownHandlers();
@@ -428,8 +431,12 @@ const TimedReader = struct {
                 self.err = error.TimedOut;
                 return error.TimedOut;
             },
-            // POSIX 的 batchAwaitConcurrent 对 net_read 用 poll 内联执行，不占并发额度。
-            error.ConcurrencyUnavailable => unreachable,
+            // 修复：旧代码 `=> unreachable` 一旦命中（如平台/IO 实现变化）即 UB。
+            // 记下真实原因，映射为 TimedOut（本函数错误集内），由上层关连接。
+            error.ConcurrencyUnavailable => {
+                self.err = error.ConcurrencyUnavailable;
+                return error.TimedOut;
+            },
             error.Canceled => |e| {
                 self.err = e;
                 return e;
@@ -506,7 +513,11 @@ const TimedWriter = struct {
                 self.err = error.TimedOut;
                 return error.TimedOut;
             },
-            error.ConcurrencyUnavailable => unreachable,
+            // 修复：同 timedRead，不再用 unreachable（可能 UB）。
+            error.ConcurrencyUnavailable => {
+                self.err = error.ConcurrencyUnavailable;
+                return error.TimedOut;
+            },
             error.Canceled => |e| {
                 self.err = e;
                 return e;

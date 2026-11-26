@@ -136,7 +136,13 @@ pub const RateLimiter = struct {
             return;
         };
         // M-23：截断过长的客户端可控 identifier（防海量唯一长 key 放大内存）。
-        const identifier = identifier_raw[0..@min(identifier_raw.len, self.config.max_identifier_len)];
+        // 修复：max_identifier_len == 0 时旧代码把 identifier 截成空串，所有
+        // 客户端塌缩进同一个桶（限流形同全局限流）。0 按「不限长」处理。
+        const max_len = if (self.config.max_identifier_len == 0)
+            identifier_raw.len
+        else
+            self.config.max_identifier_len;
+        const identifier = identifier_raw[0..@min(identifier_raw.len, max_len)];
 
         // 单调时钟：墙钟（.real）被 NTP 校正/手工改时间会重置或冻结限流窗口。
         const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
