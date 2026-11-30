@@ -113,9 +113,10 @@ fn appMain(io: std.Io, allocator: std.mem.Allocator) !void {
     // 2. 路由 + handler
     var router = try framework.Router.init(allocator);
     defer router.deinit();
-    try router.route(.GET, "/", framework.Handler.fromFn(helloHandler));
-    try router.route(.GET, "/users/:id", framework.Handler.fromFn(userHandler));
-    router.notFoundHandler(framework.Handler.fromFn(notFoundHandler));
+    // 普通函数直接注册（自动包成 Handler，无需 fromFn）
+    try router.route(.GET, "/", helloHandler);
+    try router.route(.GET, "/users/:id", userHandler);
+    router.notFoundHandler(notFoundHandler);
 
     // 3. 组装并运行（内部阻塞 accept + zio.Signal 处理 SIGINT/SIGTERM 优雅关闭）
     var server = try framework.ZioServer.init(allocator, io, config, &router);
@@ -206,7 +207,7 @@ comptime 报错。
 
 | 模式 | 工厂函数 | 生命周期 | 分配开销 | 适用场景 |
 |------|---------|---------|---------|---------|
-| **纯函数** | `fromFn` | 无状态，全局共享 | 零 | 简单的请求处理、404 |
+| **纯函数** | 直接传函数（或显式 `fromFn`） | 无状态，全局共享 | 零 | 简单的请求处理、404 |
 | **单例** | `initSingleton(T, ptr)` | main 创建并持有，框架不销毁（只存指针） | 仅启动时一次 | 全局配置、计数器、静态文件服务 |
 | **请求级** | `initFactory(T, alloc)` | 每次请求 create/destroy | 每次 1 次 create + 1 次 destroy | 请求隔离状态、上下文数据 |
 
@@ -216,11 +217,12 @@ comptime 报错。
 ### 纯函数模式（零开销）
 
 ```zig
-try router.route(.GET, "/", framework.Handler.fromFn(struct {
+// 直接传普通函数即可；Handler.fromFn(func) 仍可用（显式包装）
+try router.route(.GET, "/", struct {
     fn handler(_: *framework.Context, res: *framework.Response) !void {
         try res.text("Hello");
     }
-}.handler));
+}.handler);
 ```
 
 ### 单例模式（零分配）

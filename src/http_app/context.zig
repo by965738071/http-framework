@@ -11,12 +11,13 @@
 //! deinit 只需释放 RequestState，不需要 4 种所有权规则的 if-else 链。
 
 const std = @import("std");
-const http_protocol = @import("http_protocol");
-const error_mod = @import("error.zig");
-const Services = @import("services.zig").Services;
 
+const http_protocol = @import("http_protocol");
 pub const Request = http_protocol.Request;
+
+const error_mod = @import("error.zig");
 pub const AppError = error_mod.AppError;
+const Services = @import("services.zig").Services;
 
 /// 连接劫持钩子（如 WebSocket 升级）。
 ///
@@ -158,6 +159,14 @@ pub const RequestState = struct {
             self.arena.destroy(ud);
             node = next;
         }
+    }
+
+    /// 复用同一个 State 结构（连接层 keep-alive 热路径）：先释放上一轮的
+    /// user_data 链表，再重置为干净的初始状态并绑定新的请求 arena。
+    /// `deinit` + 覆写比逐字段清零更可靠——新增字段自动获得正确默认值。
+    pub fn reset(self: *RequestState, arena: std.mem.Allocator) void {
+        self.deinit();
+        self.* = .{ .arena = arena };
     }
 
     /// 按类型索引的中间件通讯槽。

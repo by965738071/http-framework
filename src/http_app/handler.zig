@@ -12,10 +12,12 @@
 //! `create/destroy` 对 `.func` 来说根本不存在——不再需要空操作函数。
 
 const std = @import("std");
-const context = @import("context.zig");
+
 const response = @import("http_protocol").Response;
-const Context = context.Context;
 const Response = response;
+
+const context = @import("context.zig");
+const Context = context.Context;
 
 pub const Handler = union(enum) {
     /// 纯函数处理器 — 零分配，编译期已知
@@ -45,6 +47,22 @@ pub const Handler = union(enum) {
     /// **纯函数处理器** — 零开销，无 sentinel hack
     pub fn fromFn(comptime func: *const fn (*Context, *Response) anyerror!void) Handler {
         return .{ .func = func };
+    }
+
+    /// 注册 API 的隐式适配：`Handler` 值原样透传，普通函数/函数指针
+    /// （签名与 fromFn 相同）自动包成 `.func`。
+    ///
+    /// 这样 `router.route(.GET, "/", handler)` 可以直接传函数，不必每次写
+    /// `Handler.fromFn(handler)`；运行时派发仍是同一套 union(enum) 快路径。
+    pub fn from(value: anytype) Handler {
+        const T = @TypeOf(value);
+        if (T == Handler) return value;
+        const info = @typeInfo(T);
+        const is_fn = info == .@"fn";
+        const is_fn_ptr = info == .pointer and info.pointer.size == .one and
+            @typeInfo(info.pointer.child) == .@"fn";
+        if (is_fn or is_fn_ptr) return .{ .func = value };
+        @compileError("handler must be a Handler, a function, or a function pointer, got " ++ @typeName(T));
     }
 
     /// **单例处理器** — ptr 指向全局稳定实例；处理类型从实参指针自动推导

@@ -23,11 +23,13 @@
 
 const std = @import("std");
 const http = std.http;
+
 const http_app = @import("http_app");
 const Handler = http_app.Handler;
 const Middleware = http_app.Middleware;
 const Context = http_app.Context;
 const Response = @import("http_protocol").Response;
+
 const trie_mod = @import("trie.zig");
 const Trie = trie_mod.Trie;
 const Route = trie_mod.Route;
@@ -90,10 +92,12 @@ pub const RouteGroup = struct {
     }
 
     /// 在本组前缀下注册路由。最终 pattern = 组前缀 + sub_pattern。
-    pub fn route(self: *RouteGroup, method: http.Method, sub_pattern: []const u8, handler: Handler) !void {
+    /// handler 可直接传普通函数 `(ctx, res) !void`（内部自动包成 Handler），
+    /// 也接受 Handler 值（initSingleton/initFactory/fromFn 的返回值）。
+    pub fn route(self: *RouteGroup, method: http.Method, sub_pattern: []const u8, handler: anytype) !void {
         self.router.assertNotSealed();
         const full = try joinPath(self.router.arena.allocator(), self.prefix, sub_pattern);
-        try self.router.trie.insert(method, full, .{ .handler = handler, .group = self.id });
+        try self.router.trie.insert(method, full, .{ .handler = Handler.from(handler), .group = self.id });
     }
 
     /// 创建嵌套子组。子组前缀 = 本组前缀 + sub_prefix。
@@ -160,6 +164,11 @@ pub const Router = struct {
     /// 在 debug 构建下断言失败。原子只为并发 dispatch 线程上的可见性——
     /// 注册端本身按线程契约是单线程的，不需要互斥。
     sealed: std.atomic.Value(bool) = .init(false),
+    /// 中间件链的注册期预编译结果：`compiled_chains[group_id]` 已是
+    /// 「全局 → 外层组 → 内层组」的完整切片，dispatch 直接取用，省掉
+    /// 每请求遍历祖先链 + arena 分配 + memcpy。`seal()` 时一次编译完成。
+    compiled_chains: [][]Middleware = &.{},
+    chains_compiled: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !Router {
         return .{
@@ -177,6 +186,62 @@ pub const Router = struct {
     ///（注册期单线程 / serve 后只读）见文件头。
     pub fn seal(self: *Router) void {
         self.sealed.store(true, .release);
+        // 注册期结束后一次性编译所有组的中间件链。OOM 时降级到旧的
+        // 请求期组装路径（语义不变），不让启动因优化失败而崩掉。
+        if (!self.chains_compiled) self.compileChains();
+    }
+
+    /// 在 `seal()` 里为每个组编译完整的中间件链。结果只持有切片/视图，
+    /// 不拥有中间件实例——所有权仍归 `global_middleware` /
+    /// `group_middleware`，由 `deinit` 统一释放。
+    fn compileChains(self: *Router) void {
+        const n = self.groups.items.len;
+        if (n == 0) {
+            self.chains_compiled = true;
+            return;
+        }
+        const all = self.allocator.alloc([]Middleware, n) catch return;
+        for (all) |*slot| slot.* = &.{};
+        const ids = self.allocator.alloc(trie_mod.GroupId, n) catch {
+            self.allocator.free(all);
+            return;
+        };
+        defer self.allocator.free(ids);
+
+        for (all, 0..) |*slot, gid_usize| {
+            // 自底向上收集祖先（最多 n 层，无环）；随后反向拷贝 = 外层先执行。
+            var depth: usize = 0;
+            var cur: trie_mod.GroupId = @intCast(gid_usize);
+            while (true) {
+                ids[depth] = cur;
+                depth += 1;
+                cur = self.groups.items[cur].parent orelse break;
+            }
+            var total = self.global_middleware.items.len;
+            for (ids[0..depth]) |id| total += self.groups.items[id].middleware.items.len;
+            if (total == 0) continue;
+
+            const chain = self.allocator.alloc(Middleware, total) catch {
+                for (all[0..gid_usize]) |c| {
+                    if (c.len > 0) self.allocator.free(c);
+                }
+                self.allocator.free(all);
+                return;
+            };
+            var w: usize = 0;
+            @memcpy(chain[w..][0..self.global_middleware.items.len], self.global_middleware.items);
+            w += self.global_middleware.items.len;
+            var j = depth;
+            while (j > 0) {
+                j -= 1;
+                const mws = self.groups.items[ids[j]].middleware.items;
+                @memcpy(chain[w..][0..mws.len], mws);
+                w += mws.len;
+            }
+            slot.* = chain;
+        }
+        self.compiled_chains = all;
+        self.chains_compiled = true;
     }
 
     /// 注册 API 的公共守卫。std.debug.assert 在 Debug / ReleaseSafe 下生效；
@@ -210,13 +275,22 @@ pub const Router = struct {
             // 已由 trie 释放过（同一 handler 兼作路由与 404）→ 跳过，避免双重释放。
             if (!not_found_owned_by_trie) h.deinit();
         }
+        // 预编译链只持有切片视图，释放数组本身即可（中间件实例在上面已统一 deinit）。
+        if (self.chains_compiled) {
+            for (self.compiled_chains) |c| {
+                if (c.len > 0) self.allocator.free(c);
+            }
+            self.allocator.free(self.compiled_chains);
+        }
         self.arena.deinit();
     }
 
     /// 注册路由（无组级中间件）。
-    pub fn route(self: *Router, method: http.Method, pattern: []const u8, handler: Handler) !void {
+    /// handler 可直接传普通函数 `(ctx, res) !void`（内部自动包成 Handler），
+    /// 也接受 Handler 值（initSingleton/initFactory/fromFn 的返回值）。
+    pub fn route(self: *Router, method: http.Method, pattern: []const u8, handler: anytype) !void {
         self.assertNotSealed();
-        try self.trie.insert(method, pattern, .{ .handler = handler });
+        try self.trie.insert(method, pattern, .{ .handler = Handler.from(handler) });
     }
 
     /// 注册全局中间件（作用于所有路由）。
@@ -256,8 +330,10 @@ pub const Router = struct {
     /// 与已注册路由共用同一个 handler 值是允许的，deinit 只释放一次。
     /// 重复调用会**先释放旧 handler**——Handler 是值类型，直接覆盖等于丢掉
     /// FactoryCtx 的唯一引用，永久泄漏。两种例外见实现注释。
-    pub fn notFoundHandler(self: *Router, handler: Handler) void {
+    /// 与 route 一样可直接传普通函数 `(ctx, res) !void`。
+    pub fn notFoundHandler(self: *Router, handler: anytype) void {
         self.assertNotSealed();
+        const h = Handler.from(handler);
         if (self.not_found) |old| {
             // 例外一：旧 handler 同时在 trie.registered 里（也被 route() 注册
             // 过）→ trie 才是它的持有者，deinit 时会释放一次，这里再 deinit
@@ -265,9 +341,9 @@ pub const Router = struct {
             //
             // 例外二：新旧是同一个值。先释放再赋同一个值，等于把已经释放过的
             // 指针留在 not_found 里，等 deinit 再放一次。
-            if (!std.meta.eql(old, handler) and !self.handlerOwnedByTrie(old)) old.deinit();
+            if (!std.meta.eql(old, h) and !self.handlerOwnedByTrie(old)) old.deinit();
         }
-        self.not_found = handler;
+        self.not_found = h;
     }
 
     /// 分发请求
@@ -354,32 +430,36 @@ pub const Router = struct {
             ctx.state.route_pattern = result.pattern;
         }
 
-        // 组级中间件链 = 该组及其所有祖先的 use()，按「外层 → 内层」排列。
-        // 分配在请求 arena 上，随请求一起回收。
-        const chain = try self.groupChain(ctx.arena, route_group);
-        var group_total: usize = 0;
-        for (chain) |gid| group_total += self.groups.items[gid].middleware.items.len;
-
-        // 管道顺序：全局中间件 → 外层组 → 内层组 → handler（修复 #4）。
-        // 无组级中间件时直接用全局切片，避免分配（热路径，也是最常见的情形）。
-        if (group_total == 0) {
-            const next = http_app.Next.root(self.global_middleware.items, handler);
-            try next.call(ctx, res);
-        } else {
-            // 拼接全局 + 组级中间件到请求 arena。
-            const total = self.global_middleware.items.len + group_total;
-            var combined = try ctx.arena.alloc(Middleware, total);
-            @memcpy(combined[0..self.global_middleware.items.len], self.global_middleware.items);
-            var w = self.global_middleware.items.len;
-            for (chain) |gid| {
-                const mws = self.groups.items[gid].middleware.items;
-                @memcpy(combined[w..][0..mws.len], mws);
-                w += mws.len;
-            }
-            const next = http_app.Next.root(combined, handler);
-            try next.call(ctx, res);
-        }
+        // 管道顺序：全局中间件 → 外层组 → 内层组 → handler。
+        // seal() 后链已在注册期编译好，这里 O(1) 取切片；未 seal（测试/
+        // 直接驱动 dispatch）时降级到请求 arena 上临时组装。
+        const chain = try self.middlewareChain(ctx.arena, route_group);
+        const next = http_app.Next.root(chain, handler);
+        try next.call(ctx, res);
         return true;
+    }
+
+    /// 返回「全局 + 该组及祖先」的完整中间件切片。
+    /// 快速路径：`seal()` 后直接取预编译数组（零分配零 memcpy）。
+    /// 慢路径：未 seal 时按祖先链在请求 arena 上临时组装（语义等价）。
+    fn middlewareChain(self: *const Router, alloc: std.mem.Allocator, group_id: trie_mod.GroupId) ![]const Middleware {
+        if (group_id == trie_mod.NO_GROUP) return self.global_middleware.items;
+        if (self.chains_compiled) return self.compiled_chains[group_id];
+
+        const ids = try self.groupChain(alloc, group_id);
+        var total: usize = 0;
+        for (ids) |gid| total += self.groups.items[gid].middleware.items.len;
+        if (total == 0) return self.global_middleware.items;
+
+        const combined = try alloc.alloc(Middleware, self.global_middleware.items.len + total);
+        @memcpy(combined[0..self.global_middleware.items.len], self.global_middleware.items);
+        var w = self.global_middleware.items.len;
+        for (ids) |gid| {
+            const mws = self.groups.items[gid].middleware.items;
+            @memcpy(combined[w..][0..mws.len], mws);
+            w += mws.len;
+        }
+        return combined;
     }
 
     /// 从 `group` 向上走到根，返回「外层在前」的分组 id 链（分配在 `alloc` 上）。
@@ -508,6 +588,85 @@ test "Router dispatches to matched route" {
 
     const matched = try router.dispatch(&ctx, &res);
     try std.testing.expect(matched);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..writer.end], "hello") != null);
+}
+
+test "Handler.from: 普通函数/函数指针自动包装，Handler 值原样透传" {
+    const plain = Handler.from(struct {
+        fn h(_: *Context, _: *Response) !void {}
+    }.h);
+    try std.testing.expect(plain == .func);
+
+    const fn_ptr: *const fn (*Context, *Response) anyerror!void = struct {
+        fn h(_: *Context, _: *Response) !void {}
+    }.h;
+    const from_ptr = Handler.from(fn_ptr);
+    try std.testing.expect(from_ptr == .func);
+    try std.testing.expect(from_ptr.func == fn_ptr);
+
+    const explicit = Handler.fromFn(struct {
+        fn h(_: *Context, _: *Response) !void {}
+    }.h);
+    const passthrough = Handler.from(explicit);
+    try std.testing.expect(passthrough.func == explicit.func);
+}
+
+test "Router.route/notFoundHandler 直接接收普通函数" {
+    const allocator = std.testing.allocator;
+    var router = try Router.init(allocator);
+    defer router.deinit();
+
+    // 普通函数直接注册（不再需要 Handler.fromFn）
+    try router.route(.GET, "/hello", struct {
+        fn h(_: *Context, res: *Response) !void {
+            try res.text("hello");
+        }
+    }.h);
+    router.notFoundHandler(struct {
+        fn h(_: *Context, res: *Response) !void {
+            _ = res.statusCode(.not_found);
+            try res.text("custom 404");
+        }
+    }.h);
+
+    // 组路由同样接受普通函数
+    var group = try router.group("/api");
+    try group.route(.GET, "/ping", struct {
+        fn h(_: *Context, res: *Response) !void {
+            try res.text("pong");
+        }
+    }.h);
+
+    // 派发验证普通函数真的被调用
+    var state = http_app.RequestState{ .arena = allocator };
+    defer state.deinit();
+    const cfg = http_app.RequestConfig{};
+    var req = @import("http_protocol").Request{
+        .method = .GET,
+        .target = "/hello",
+        .path = "/hello",
+        .query = "",
+        .version = .@"HTTP/1.1",
+        .head_bytes = "GET /hello HTTP/1.1\r\n\r\n",
+        .content_type = null,
+        .content_length = null,
+        .transfer_encoding = .none,
+        .body = .none,
+    };
+    var ctx = Context{
+        .request = &req,
+        .state = &state,
+        .config = &cfg,
+        .arena = allocator,
+        .io = undefined,
+    };
+
+    var buf: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    var res = Response.init(allocator, @import("http_protocol").Sink.testSink(&writer));
+    defer res.deinit();
+
+    try std.testing.expect(try router.dispatch(&ctx, &res));
     try std.testing.expect(std.mem.indexOf(u8, buf[0..writer.end], "hello") != null);
 }
 
@@ -818,6 +977,44 @@ test "F-11: 中间件执行顺序 = 全局 → 外层组 → 内层组" {
 
     var buf: [512]u8 = undefined;
     _ = try dispatchPath(&router, allocator, "/api/v1/ping", &buf);
+    try std.testing.expectEqualStrings("GOI", trace.slice());
+}
+
+test "seal(): 预编译中间件链保持全局 → 外层 → 内层顺序（含 404）" {
+    const allocator = std.testing.allocator;
+    var router = try Router.init(allocator);
+    defer router.deinit();
+
+    const h = Handler.fromFn(struct {
+        fn f(_: *Context, res: *Response) !void {
+            _ = res;
+        }
+    }.f);
+
+    var trace = Trace{};
+    var g_mw = TraceMiddleware{ .tag = 'G', .trace = &trace };
+    var o_mw = TraceMiddleware{ .tag = 'O', .trace = &trace };
+    var i_mw = TraceMiddleware{ .tag = 'I', .trace = &trace };
+
+    try router.use(Middleware.init(TraceMiddleware, &g_mw));
+    var api = try router.group("/api");
+    try api.use(Middleware.init(TraceMiddleware, &o_mw));
+    var v1 = try api.group("/v1");
+    try v1.use(Middleware.init(TraceMiddleware, &i_mw));
+    try v1.route(.GET, "/ping", h);
+
+    // 编译发生在 seal()，此后 dispatch 直接取预编译切片。
+    router.seal();
+    try std.testing.expect(router.chains_compiled);
+    try std.testing.expectEqual(@as(usize, 2), router.compiled_chains.len);
+
+    var buf: [512]u8 = undefined;
+    _ = try dispatchPath(&router, allocator, "/api/v1/ping", &buf);
+    try std.testing.expectEqualStrings("GOI", trace.slice());
+
+    // 404：最长前缀组 /api/v1 同样走编译链，顺序不变。
+    trace.len = 0;
+    _ = try dispatchPath(&router, allocator, "/api/v1/missing", &buf);
     try std.testing.expectEqualStrings("GOI", trace.slice());
 }
 

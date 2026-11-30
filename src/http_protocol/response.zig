@@ -167,6 +167,15 @@ pub const Response = struct {
         self.cookies.deinit(self.allocator);
     }
 
+    /// 复用同一个 Response 结构（连接层 keep-alive 热路径）：先释放上一轮的
+    /// owned_strings / headers / cookies，再重置为干净的初始状态并绑定新的
+    /// allocator + sink。生产上 allocator 是 arena，`free` 为 no-op；语义上
+    /// 仍先 deinit，保证裸 allocator 场景下不泄漏。
+    pub fn reset(self: *Self, allocator: mem.Allocator, sink: Sink) void {
+        self.deinit();
+        self.* = .{ .allocator = allocator, .sink = sink };
+    }
+
     // ── 缓冲模式（回应 bug.md §3：中间件在 handler 之后能修改响应）──────
 
     /// 启用缓冲模式：后续 text()/html()/json() 只存不发送。

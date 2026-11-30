@@ -12,14 +12,33 @@
 
 const std = @import("std");
 const http = std.http;
-const http_protocol = @import("http_protocol");
+
 const http_app = @import("http_app");
+const http_protocol = @import("http_protocol");
 const http_router = @import("http_router");
 
 /// 无 body 方法（GET/DELETE/…）携带 Content-Length 时，响应后最多排空这么多字节。
 /// CL 是攻击者可控的：不设上限地「排空后丢弃」会变成带宽放大器（回几个字节、
 /// 陪读任意多字节）。超限不排空，改为响应后直接关连接（Issue 5）。
 const IGNORED_BODY_DRAIN_CAP: u64 = 64 * 1024;
+
+/// 跨请求复用的 RequestState + Response。keep-alive 连接上每轮请求都重建
+/// 这两个结构是纯浪费（它们内部是 ArrayList，重建 = 清零 + 首次分配）。
+/// 复用后每轮只 reset（归还上一轮的 ArrayList 缓冲，绑定新 arena/sink）。
+const Reusable = struct {
+    state: http_app.RequestState,
+    res: http_protocol.Response,
+
+    fn reset(self: *Reusable, allocator: std.mem.Allocator, sink: http_protocol.Sink) void {
+        self.state.reset(allocator);
+        self.res.reset(allocator, sink);
+    }
+
+    fn deinit(self: *Reusable) void {
+        self.state.deinit();
+        self.res.deinit();
+    }
+};
 
 pub const ConnectionRunner = struct {
     /// 汇合点：已建好、已设好超时的读写接口（由后端提供）。
@@ -43,6 +62,18 @@ pub const ConnectionRunner = struct {
     head_timeout_ctx: ?*anyopaque = null,
     on_head_begin: ?*const fn (?*anyopaque) void = null,
     on_head_end: ?*const fn (?*anyopaque) void = null,
+    /// 跨请求复用的状态/响应结构（由 run() 创建并 deinit）。
+    /// 只驱动单次 processRequest 的测试可以不设置，走一次性局部结构。
+    reuse: ?Reusable = null,
+
+    /// 释放跨请求复用的资源。run() 会自动调用；只驱动 processRequest 的
+    /// 调用方也应在结束后调用一次，避免复用结构泄漏。
+    pub fn deinit(self: *ConnectionRunner) void {
+        if (self.reuse) |*r| {
+            r.deinit();
+            self.reuse = null;
+        }
+    }
 
     /// 跑完一条连接的完整 keep-alive 生命周期。不 close 连接（调用方负责）。
     pub fn run(self: *ConnectionRunner) void {
@@ -56,6 +87,8 @@ pub const ConnectionRunner = struct {
 
         var arenas = http_app.Arenas.init(self.allocator);
         defer arenas.deinit();
+        // LIFO：先释放复用的 state/res（它们的 allocator 指向 arena），再释放 arena。
+        defer self.deinit();
 
         var http_server = http.Server.init(self.reader, self.writer);
         var conn_loop = http_protocol.ConnectionLoop.init(&http_server, &arenas.request);
@@ -194,9 +227,27 @@ pub const ConnectionRunner = struct {
         keep_alive: bool,
     ) !?http_app.Hijack {
         const arena_alloc = arenas.requestAllocator();
+        const sink = http_protocol.Sink.fromHttp(http_request);
 
-        var state = http_app.RequestState{ .arena = arena_alloc };
-        defer state.deinit();
+        // 连接级复用：run() 路径跨请求复用同一个 state/res；单次驱动
+        // processRequest 的测试没设置 reuse，走一次性局部结构（行为不变）。
+        var local_state: http_app.RequestState = undefined;
+        var local_res: http_protocol.Response = undefined;
+        const state: *http_app.RequestState = if (self.reuse) |*r| blk: {
+            r.reset(arena_alloc, sink);
+            break :blk &r.state;
+        } else blk: {
+            local_state = .{ .arena = arena_alloc };
+            break :blk &local_state;
+        };
+        const res: *http_protocol.Response = if (self.reuse) |*r| &r.res else blk: {
+            local_res = http_protocol.Response.init(arena_alloc, sink);
+            break :blk &local_res;
+        };
+        defer if (self.reuse == null) {
+            local_state.deinit();
+            local_res.deinit();
+        };
 
         // M-19：RequestConfig.trust_proxy 已删除（从未有过读取方的死字段，
         // 限流器用自己的 RateLimitConfig.trust_proxy）；body_size_limit 由
@@ -207,7 +258,7 @@ pub const ConnectionRunner = struct {
 
         var ctx = http_app.Context{
             .request = request,
-            .state = &state,
+            .state = state,
             .config = &req_config,
             .arena = arena_alloc,
             .io = self.io,
@@ -215,8 +266,6 @@ pub const ConnectionRunner = struct {
             .peer_ip = self.peer_ip,
         };
 
-        var res = http_protocol.Response.init(arena_alloc, http_protocol.Sink.fromHttp(http_request));
-        defer res.deinit();
         // keep-alive 决策由 ConnectionRunner 统一下发：为 false 时 std 写
         // `Connection: close`，客户端不会把即将关闭的连接当可复用（P1-3）。
         res.keep_alive = keep_alive;
@@ -236,7 +285,7 @@ pub const ConnectionRunner = struct {
         });
 
         const dispatch_start = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
-        _ = self.router.dispatch(&ctx, &res) catch |err| {
+        _ = self.router.dispatch(&ctx, res) catch |err| {
             self.lifecycle.emit(.request_error, .{
                 .ctx = &ctx,
                 .method = request.method,
@@ -253,7 +302,7 @@ pub const ConnectionRunner = struct {
             // 复用连接却收到 FIN，后续请求全部失败。旧代码只对 413 置 false。
             res.keep_alive = false;
             if (!res.sent) {
-                renderAppErrorOr500(&res, ctx.state.getUserData(http_app.AppError));
+                renderAppErrorOr500(res, ctx.state.getUserData(http_app.AppError));
             }
             // 缓冲模式下（压缩/计时中间件会开启）res.text 只存入 pending_body，
             // 必须 flush 才会真正写出。不在这里 flush 会导致 client 永远收不到响应
@@ -309,7 +358,7 @@ pub const ConnectionRunner = struct {
                 // 500。旧代码这里是 `catch {}`，于是渲染一失败就留下一个
                 // 没有任何响应体的连接——客户端只能挂到超时，而服务端日志
                 // 里什么都没有。
-                renderAppErrorOr500(&res, app_err);
+                renderAppErrorOr500(res, app_err);
             } else {
                 try res.text("");
             }

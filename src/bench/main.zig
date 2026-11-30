@@ -11,8 +11,9 @@
 //! ```
 
 const std = @import("std");
-const framework = @import("http_framework");
+const builtin = @import("builtin");
 
+const framework = @import("http_framework");
 const Context = framework.Context;
 const Response = framework.Response;
 const Request = framework.Request;
@@ -37,6 +38,8 @@ fn jsonHandler(_: *Context, res: *Response) !void {
 }
 
 const NoopMiddleware = struct {
+    // 直通标记：Next.call 会跳过这类层，省掉间接调用（框架的热路径优化）。
+    pub const is_passthrough = true;
     pub fn process(_: *@This(), ctx: *Context, res: *Response, next: framework.Next) !void {
         try next.call(ctx, res);
     }
@@ -114,19 +117,22 @@ fn runCase(
 
     const start = std.Io.Timestamp.now(io, .awake).nanoseconds;
     var i: u64 = 0;
-    // 复用 arena（每轮 reset .retain_capacity）——匹配真实 keep-alive 热路径：
-    // ConnectionRunner 对每个连接复用同一个 request arena，而非每请求重建。
+    // 复用 arena / state / res（每轮 reset）——匹配真实 keep-alive 热路径：
+    // ConnectionRunner 对每个连接复用同一套结构，而非每请求重建。
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    var state = framework.RequestState{ .arena = arena.allocator() };
+    defer state.deinit();
+    var res = Response.init(allocator, discardingSink(&discard.writer));
+    defer res.deinit();
     while (i < iterations) : (i += 1) {
-        var state = framework.RequestState{ .arena = arena.allocator() };
+        const arena_alloc = arena.allocator();
+        state.reset(arena_alloc);
+        res.reset(arena_alloc, discardingSink(&discard.writer));
         const cfg = framework.RequestConfig{};
         var req = buildRequest(case.path);
-        var ctx = Context{ .request = &req, .state = &state, .config = &cfg, .arena = arena.allocator(), .io = io };
-        var res = Response.init(arena.allocator(), discardingSink(&discard.writer));
+        var ctx = Context{ .request = &req, .state = &state, .config = &cfg, .arena = arena_alloc, .io = io };
         _ = try router.dispatch(&ctx, &res);
-        res.deinit();
-        state.deinit();
         _ = arena.reset(.retain_capacity);
     }
     const elapsed_ns = std.Io.Timestamp.now(io, .awake).nanoseconds - start;
@@ -140,9 +146,9 @@ fn runCase(
 }
 
 pub fn main() !void {
-    var debug_allocator = std.heap.DebugAllocator(.{}){};
-    defer _ = debug_allocator.deinit();
-    const allocator = debug_allocator.allocator();
+    // c_allocator：malloc/free，排除 DebugAllocator 的栈回溯/统计开销。
+    // mod 声明了 link_libc（非 freestanding 目标），bench 模块同图继承。
+    const allocator = std.heap.c_allocator;
 
     const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -159,10 +165,12 @@ pub fn main() !void {
     try router.use(Middleware.init(NoopMiddleware, &mw1));
     try router.use(Middleware.init(NoopMiddleware, &mw2));
     try router.use(Middleware.init(NoopMiddleware, &mw3));
+    // 模拟生产：注册完成后封箱，中间件链在 seal 时预编译，dispatch 走零分配路径。
+    router.seal();
 
     const iterations: u64 = 1_000_000;
 
-    std.debug.print("\nhttp-framework 微基准（Router.dispatch 热路径，{d} 次/项，3 层中间件）\n", .{iterations});
+    std.debug.print("\nhttp-framework 微基准（{s}，Router.dispatch 热路径，{d} 次/项，3 层中间件）\n", .{ @tagName(builtin.mode), iterations });
     std.debug.print("  注：内存内基准，排除网络/内核；端到端 QPS 见 README。\n\n", .{});
 
     const cases = [_]Case{

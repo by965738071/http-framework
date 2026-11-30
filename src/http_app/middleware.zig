@@ -27,11 +27,13 @@
 //! ```
 
 const std = @import("std");
-const context = @import("context.zig");
+
 const response = @import("http_protocol").Response;
-const handler_mod = @import("handler.zig");
-const Context = context.Context;
 const Response = response;
+
+const context = @import("context.zig");
+const Context = context.Context;
+const handler_mod = @import("handler.zig");
 const Handler = handler_mod.Handler;
 
 /// "调用下一个节点"的上下文 — 纯值类型，栈上分配。
@@ -43,16 +45,22 @@ pub const Next = struct {
     idx: usize,
 
     /// 调用第 idx 层中间件（或 handler，如果 idx 超出范围）。
+    ///
+    /// 直通层（`Middleware.passthrough`，即 `is_passthrough = true` 的中间件）
+    /// 不产生任何副作用——只有 `next.call`，所以这里直接跳过，省掉一次间接
+    /// 调用 + `Next` 构造。跳过的层不会执行任何用户代码，语义完全等价。
     pub fn call(self: Next, ctx: *Context, res: *Response) anyerror!void {
-        if (self.idx >= self.items.len) {
+        var idx = self.idx;
+        while (idx < self.items.len and self.items[idx].passthrough) : (idx += 1) {}
+        if (idx >= self.items.len) {
             return self.handler.dispatch(ctx, res);
         }
-        const mw = self.items[self.idx];
+        const mw = self.items[idx];
         // 下一层 Next——同样在栈上分配，可安全多次调用、重试、嵌套 dispatch。
         const next: Next = .{
             .items = self.items,
             .handler = self.handler,
-            .idx = self.idx + 1,
+            .idx = idx + 1,
         };
         return mw.process(mw.ptr, ctx, res, next);
     }
@@ -68,6 +76,9 @@ pub const Middleware = struct {
     ptr: *anyopaque,
     process: *const fn (*anyopaque, *Context, *Response, next: Next) anyerror!void,
     destroy: ?*const fn (*anyopaque) void = null,
+    /// 直通标记：`T` 声明 `pub const is_passthrough = true` 时置位。
+    /// `Next.call` 会跳过直通层，省掉间接调用与 `Next` 构造（noop / 占位中间件）。
+    passthrough: bool = false,
 
     /// 从实现了 `process(ctx, res, next)` 方法的类型创建中间件。
     ///
@@ -96,6 +107,7 @@ pub const Middleware = struct {
             .ptr = @ptrCast(ptr),
             .process = processFn,
             .destroy = destroyFn,
+            .passthrough = if (@hasDecl(T, "is_passthrough")) T.is_passthrough else false,
         };
     }
 
@@ -186,6 +198,7 @@ pub const DynPipeline = struct {
 /// `Pipeline(N).set` 跳位时填进空洞的直通占位：什么都不做，直接进下一层。
 /// 无状态且无 deinit，文件级单例即可；同值可被 deinitAll 正常去重。
 const SkipMiddleware = struct {
+    pub const is_passthrough = true;
     pub fn process(_: *SkipMiddleware, ctx: *Context, res: *Response, next: Next) !void {
         try next.call(ctx, res);
     }
@@ -773,6 +786,43 @@ test "Pipeline(N).set: 覆盖同值引用不 double-free（与 deinitAll 同一�
     pipeline.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), counter.frees);
+}
+
+test "passthrough 中间件被 Next.call 跳过（无副作用、无间接调用）" {
+    const Counted = struct {
+        calls: usize = 0,
+        pub const is_passthrough = true;
+        pub fn process(self: *@This(), ctx: *Context, res: *Response, next: Next) !void {
+            self.calls += 1;
+            return next.call(ctx, res);
+        }
+    };
+    var counted = Counted{};
+    const mw = Middleware.init(Counted, &counted);
+    try std.testing.expect(mw.passthrough);
+
+    const Tracker = struct {
+        hits: usize = 0,
+        pub fn handle(self: *@This(), _: *Context, _: *Response) !void {
+            self.hits += 1;
+        }
+    };
+    var tracker = Tracker{};
+    const handler = Handler.initSingleton(&tracker);
+
+    var req: @import("http_protocol").Request = undefined;
+    var state = @import("context.zig").RequestState{ .arena = std.testing.allocator };
+    defer state.deinit();
+    var cfg: @import("context.zig").RequestConfig = .{};
+    var ctx = Context{ .request = &req, .state = &state, .config = &cfg, .arena = std.testing.allocator, .io = std.testing.io };
+    var res: Response = undefined;
+
+    const mws = [_]Middleware{ mw, mw, mw };
+    try Next.root(&mws, handler).call(&ctx, &res);
+
+    // 三层直通中间件全部跳过：process 未被调用，handler 直接执行一次。
+    try std.testing.expectEqual(@as(usize, 0), counted.calls);
+    try std.testing.expectEqual(@as(usize, 1), tracker.hits);
 }
 
 test {

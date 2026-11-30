@@ -11,9 +11,9 @@
 //! 与真实并发相当；Windows 上 per-operation 读写超时暂不可用（退化为阻塞，setup 会告警）。
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const framework = @import("http_framework");
-const builtin = @import("builtin");
 
 pub fn main(init: std.process.Init) !void {
     // debug / ReleaseSafe：init.gpa 本身已经是 runtime 配置好的 SafeAllocator
@@ -39,14 +39,10 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.panic("heap memory leaked (see report above)", .{});
             }
         }
-        try run(leak_check.allocator());
+        try framework.runZio(leak_check.allocator(), appMain);
     } else {
-        try run(init.gpa);
+        try framework.runZio(init.gpa, appMain);
     }
-}
-
-pub fn run(gpa: std.mem.Allocator) !void {
-    try framework.runZio(gpa, appMain);
 }
 
 fn appMain(io: std.Io, allocator: std.mem.Allocator) !void {
@@ -62,14 +58,14 @@ fn appMain(io: std.Io, allocator: std.mem.Allocator) !void {
     var router = try framework.Router.init(allocator);
     defer router.deinit();
 
-    try router.route(.GET, "/", framework.Handler.fromFn(helloHandler));
-    try router.route(.GET, "/users/:id", framework.Handler.fromFn(userHandler));
-    try router.route(.GET, "/health", framework.Handler.fromFn(healthHandler));
+    try router.route(.GET, "/", helloHandler);
+    try router.route(.GET, "/users/:id", userHandler);
+    try router.route(.GET, "/health", healthHandler);
 
     var api_handler = ApiHandler{};
     try router.route(.GET, "/api", framework.Handler.initSingleton(&api_handler));
-    try router.route(.POST, "/login", framework.Handler.fromFn(loginHandler));
-    try router.route(.POST, "/upload", framework.Handler.fromFn(uploadHandler));
+    try router.route(.POST, "/login", loginHandler);
+    try router.route(.POST, "/upload", uploadHandler);
 
     var static_server = framework.StaticFileServer.init(allocator, io, "./public", "/static");
     try router.route(.GET, "/static/*", framework.Handler.initSingleton(&static_server));
@@ -186,11 +182,7 @@ fn loginHandler(ctx: *framework.Context, res: *framework.Response) !void {
         },
         else => return err, // OutOfMemory 等继续向上传播，由连接层统一 500
     };
-    const body = framework.parseJson(LoginRequest, ctx.arena, raw) catch |err| {
-        // 非解析错误（OOM）不能吞成 400。
-        if (err == error.OutOfMemory) return err;
-        return ctx.failWith(.{ .status = .bad_request, .message = "invalid JSON body" });
-    };
+    const body = try framework.parseJson(LoginRequest, ctx.arena, raw);
 
     // 实际应用这里应该查数据库验证密码
     // 用 constantTimeEql 做恒定时间比较，避免 timing 侧信道。
@@ -276,3 +268,4 @@ const TimingMiddleware = struct {
         _ = res.header("X-Response-Time-ns", std.fmt.allocPrint(ctx.arena, "{d}", .{elapsed}) catch "?") catch {};
     }
 };
+
