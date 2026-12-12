@@ -676,7 +676,8 @@ fn getContentType(path: []const u8) []const u8 {
     // 小写化后比较（大小写不敏感：PHOTO.JPG 也能识别）。
     var buf: [16]u8 = undefined;
     if (ext_raw.len == 0 or ext_raw.len > buf.len) return "application/octet-stream";
-    const ext = std.ascii.lowerString(buf[0..ext_raw.len], ext_raw);
+    std.ascii.lowerString(buf[0..ext_raw.len], ext_raw);
+    const ext = buf[0..ext_raw.len];
     const type_map = .{
         .{ ".html", "text/html; charset=utf-8" },
         .{ ".htm", "text/html; charset=utf-8" },

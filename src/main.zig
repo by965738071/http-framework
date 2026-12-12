@@ -20,12 +20,12 @@ pub fn main(init: std.process.Init) !void {
     // （线程安全，进程退出时会自动打印每个泄漏的分配点与调用栈）。注意 std
     // 自己的退出检查不影响退出码（start.zig 里明确注释了这一点），所以需要
     // 「发现泄漏 → 非零退出」时，再包一层 SafeAllocator 拿 deinit() 的泄漏计数。
-    const check_leaks = switch (builtin.mode) {
+    const check_leaks = switch (builtin.optimize) {
         .debug, .safe => true,
         .fast, .small => false,
     };
 
-    std.log.info("Running in {s} mode", .{@tagName(builtin.mode)});
+    std.log.info("Running in {s} mode", .{@tagName(builtin.optimize)});
 
     if (check_leaks) {
         // 双层 SafeAllocator 是有意为之：内层负责泄漏计数与退出时的 panic；
@@ -268,4 +268,3 @@ const TimingMiddleware = struct {
         _ = res.header("X-Response-Time-ns", std.fmt.allocPrint(ctx.arena, "{d}", .{elapsed}) catch "?") catch {};
     }
 };
-
