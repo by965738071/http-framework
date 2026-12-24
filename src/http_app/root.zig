@@ -51,9 +51,6 @@ pub const Arenas = @import("arena.zig").Arenas;
 pub const Services = @import("services.zig").Services;
 pub const nowMs = @import("util.zig").nowMs;
 
-pub const ManagedStringHashMap = @import("hash_map.zig").ManagedStringHashMap;
-pub const ManagedAutoHashMap = @import("hash_map.zig").ManagedAutoHashMap;
-
 const std = @import("std");
 
 test {

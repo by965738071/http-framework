@@ -16,10 +16,9 @@ const Request = http_app.Request;
 const RequestState = http_app.RequestState;
 const RequestConfig = http_app.RequestConfig;
 const Response = http_protocol.Response;
-const ManagedStringHashMap = http_app.ManagedStringHashMap;
 
 /// Session 数据（键值对存储）
-pub const SessionData = ManagedStringHashMap([]const u8);
+pub const SessionData = std.StringHashMapUnmanaged([]const u8);
 
 /// Session 记录
 const SessionRecord = struct {
@@ -53,7 +52,7 @@ pub const SessionManager = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     config: SessionConfig,
-    sessions: ManagedStringHashMap(SessionRecord),
+    sessions: std.StringHashMapUnmanaged(SessionRecord),
     mutex: std.Io.Mutex = .init,
     last_cleanup: i96 = 0,
 
@@ -64,7 +63,7 @@ pub const SessionManager = struct {
             .allocator = allocator,
             .io = io,
             .config = config,
-            .sessions = ManagedStringHashMap(SessionRecord).init(allocator),
+            .sessions = .empty,
         };
     }
 
@@ -77,7 +76,7 @@ pub const SessionManager = struct {
             self.freeSessionData(&record.data);
             self.allocator.free(record.id);
         }
-        self.sessions.deinit();
+        self.sessions.deinit(self.allocator);
     }
 
     /// 获取或创建 Session（线程安全）。
@@ -144,8 +143,8 @@ pub const SessionManager = struct {
         const now_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         const id_dup = try self.allocator.dupe(u8, session_id);
         errdefer self.allocator.free(id_dup);
-        var data = SessionData.init(self.allocator);
-        errdefer data.deinit();
+        var data: SessionData = .empty;
+        errdefer data.deinit(self.allocator);
 
         // 修复 A1：先写 Set-Cookie，再插 map。
         // 若 setCookieFull 失败，上面的 errdefer 会清理 session_id/id_dup/data，
@@ -169,7 +168,7 @@ pub const SessionManager = struct {
         };
         // put 成功后 session_id（key）与 record 的所有权移交 map；函数随后正常
         // 返回，errdefer 不触发。若 put 失败，errdefer 释放全部临时分配。
-        try self.sessions.put(session_id, record);
+        try self.sessions.put(self.allocator, session_id, record);
 
         self.maybeCleanupLocked();
         return session_id;
@@ -221,7 +220,7 @@ pub const SessionManager = struct {
         const val_dup = try self.allocator.dupe(u8, value);
         errdefer self.allocator.free(val_dup);
 
-        const gop = try record.data.getOrPut(key);
+        const gop = try record.data.getOrPut(self.allocator, key);
         if (gop.found_existing) {
             // 重复 key：释放旧 key 和旧 value，复用槽位（key 用新 dup 覆盖）。
             self.allocator.free(gop.key_ptr.*);
@@ -280,7 +279,7 @@ pub const SessionManager = struct {
             self.allocator.free(entry.key_ptr.*);
             self.allocator.free(entry.value_ptr.*);
         }
-        data.deinit();
+        data.deinit(self.allocator);
     }
 
     /// L-54：过期清理是全表 O(n) 扫描且在全局锁内执行（每 cleanup_interval_sec
@@ -392,11 +391,11 @@ test "SessionManager.setData/getData round trip" {
     const id_dup = try allocator.dupe(u8, "test_session");
     const record = SessionRecord{
         .id = try allocator.dupe(u8, "test_session"),
-        .data = SessionData.init(allocator),
+        .data = .empty,
         .expires = now + @as(i96, 3600) * 1_000_000_000,
         .created = now,
     };
-    try sm.sessions.put(id_dup, record);
+    try sm.sessions.put(allocator, id_dup, record);
 
     try sm.setData("test_session", "username", "alice");
     try sm.setData("test_session", "role", "admin");
@@ -418,11 +417,11 @@ test "SessionManager.setData overwrites without leak" {
     const id_dup = try allocator.dupe(u8, "overwrite_test");
     const record = SessionRecord{
         .id = try allocator.dupe(u8, "overwrite_test"),
-        .data = SessionData.init(allocator),
+        .data = .empty,
         .expires = now + @as(i96, 3600) * 1_000_000_000,
         .created = now,
     };
-    try sm.sessions.put(id_dup, record);
+    try sm.sessions.put(allocator, id_dup, record);
 
     // 第一次设置
     try sm.setData("overwrite_test", "key", "value1");
@@ -451,18 +450,18 @@ test "SessionManager.getStats with sessions" {
 
     // Active
     const id1 = try allocator.dupe(u8, "active_1");
-    try sm.sessions.put(id1, .{
+    try sm.sessions.put(allocator, id1, .{
         .id = try allocator.dupe(u8, "active_1"),
-        .data = SessionData.init(allocator),
+        .data = .empty,
         .expires = now + @as(i96, 3600) * 1_000_000_000,
         .created = now,
     });
 
     // Expired
     const id2 = try allocator.dupe(u8, "expired_1");
-    try sm.sessions.put(id2, .{
+    try sm.sessions.put(allocator, id2, .{
         .id = try allocator.dupe(u8, "expired_1"),
-        .data = SessionData.init(allocator),
+        .data = .empty,
         .expires = now - @as(i96, 3600) * 1_000_000_000,
         .created = now - @as(i96, 7200) * 1_000_000_000,
     });
@@ -509,9 +508,9 @@ test "SessionManager.rotate 轮换会话（M5，防会话固定）" {
 
     // 预置攻击者预取的会话（规避 createSessionLocked 的 Set-Cookie 开销）。
     const now = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
-    _ = try sm.sessions.put(try allocator.dupe(u8, "attacker_preset"), .{
+    _ = try sm.sessions.put(allocator, try allocator.dupe(u8, "attacker_preset"), .{
         .id = try allocator.dupe(u8, "attacker_preset"),
-        .data = SessionData.init(allocator),
+        .data = .empty,
         .expires = now + @as(i96, 3600) * 1_000_000_000,
         .created = now,
     });
@@ -546,9 +545,9 @@ test "SessionManager 满员时采样驱逐而非拒绝（M7）" {
 
     const now = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
     for ([_][]const u8{ "a", "b", "c" }) |id| {
-        _ = try sm.sessions.put(try allocator.dupe(u8, id), .{
+        _ = try sm.sessions.put(allocator, try allocator.dupe(u8, id), .{
             .id = try allocator.dupe(u8, id),
-            .data = SessionData.init(allocator),
+            .data = .empty,
             .expires = now + @as(i96, 3600) * 1_000_000_000,
             .created = now,
         });

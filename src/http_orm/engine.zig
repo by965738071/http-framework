@@ -22,12 +22,8 @@
 //! ```
 
 const std = @import("std");
-const http_app = @import("http_app");
 const schema_mod = @import("schema.zig");
 const query_mod = @import("query.zig");
-
-const ManagedAutoHashMap = http_app.ManagedAutoHashMap;
-const ManagedStringHashMap = http_app.ManagedStringHashMap;
 
 const TableSchema = schema_mod.TableSchema;
 const FieldValue = schema_mod.FieldValue;
@@ -67,14 +63,14 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
         /// 已释放的内存。closing 只在持锁期间读写，lock() 成功后立即复核。
         closing: bool = false,
         /// 主键 id -> rows 下标，提供 O(1) 的 findById
-        id_index: ManagedAutoHashMap(u64, usize) = undefined,
+        id_index: std.AutoHashMapUnmanaged(u64, usize) = undefined,
         /// 唯一单字段增量索引：key（store 自持有，allocator 分配）→ 行 id。
         /// F-NEW-8：旧实现 insert 的 checkUnique 对每个唯一字段全表线性扫描
         /// O(唯一字段数 × 行数)，高频 update（如 last_login_at）每写必付一次。
         /// 维护点：open（load 后重建）、insert、update 提交、delete、truncate、close。
-        field_key_maps: []ManagedStringHashMap(u64) = &.{},
+        field_key_maps: []std.StringHashMapUnmanaged(u64) = &.{},
         /// 唯一联合索引增量索引：组 key（store 自持有）→ 任一行 id
-        index_key_maps: []ManagedStringHashMap(u64) = &.{},
+        index_key_maps: []std.StringHashMapUnmanaged(u64) = &.{},
         /// 保护并发读写（rows、next_id、文件 flush）
         mutex: std.Io.Mutex = .init,
 
@@ -145,14 +141,14 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                 .next_id = 1,
                 .rows = std.ArrayList(T).empty,
                 .dirty = false,
-                .id_index = ManagedAutoHashMap(u64, usize).init(allocator),
+                .id_index = .empty,
             };
             errdefer {
                 // 修复：open 失败路径也要释放已加载行的字符串字段，否则整表泄漏。
                 // （load 成功、后续 initUniqueMaps/buildUniqueIndexes 失败时 rows 已填充）
                 for (self.rows.items) |row| freeStringFields(T, allocator, row);
                 self.rows.deinit(allocator);
-                self.id_index.deinit();
+                self.id_index.deinit(allocator);
             }
 
             const cwd = std.Io.Dir.cwd();
@@ -224,7 +220,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                 freeStringFields(T, self.allocator, row);
             }
             self.rows.deinit(self.allocator);
-            self.id_index.deinit();
+            self.id_index.deinit(self.allocator);
             self.allocator.free(self.data_dir);
             // mutex 是结构体的一部分，必须先解锁再销毁
             self.unlock();
@@ -364,7 +360,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
 
                 // 先预留容量，之后 append/putAssumeCapacity 均不可失败（避免把已
                 // dup 的字符串留半截：要么整行进表，要么 errdefer 释放）。
-                try self.id_index.ensureUnusedCapacity(1);
+                try self.id_index.ensureUnusedCapacity(self.allocator, 1);
                 try self.rows.ensureUnusedCapacity(self.allocator, 1);
                 const idx = self.rows.items.len;
                 self.rows.appendAssumeCapacity(row);
@@ -476,7 +472,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
             // 先把两个可失败的容量预留好，之后 append + put 都不会失败。
             // 旧实现先 dupStringFields 再 append/put：若 id_index.put OOM，
             // errdefer 会释放字符串，但行已经进了 self.rows → 之后 flush/close 是 UAF。
-            try self.id_index.ensureUnusedCapacity(1);
+            try self.id_index.ensureUnusedCapacity(self.allocator, 1);
             try self.rows.ensureUnusedCapacity(self.allocator, 1);
             // 唯一键索引的登记容量一并预留在「可失败段」内，保证 register
             // 阶段不可失败（缺一块都会导致索引与行脱同步）。
@@ -600,9 +596,9 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
             defer key_arena.deinit();
             const key_alloc = key_arena.allocator();
 
-            var unique_sets = std.ArrayList(ManagedStringHashMap(void)).empty;
+            var unique_sets = std.ArrayList(std.StringHashMapUnmanaged(void)).empty;
             defer {
-                for (unique_sets.items) |*m| m.deinit();
+                for (unique_sets.items) |*m| m.deinit(self.allocator);
                 unique_sets.deinit(self.allocator);
             }
             var unique_field_names = std.ArrayList([]const u8).empty;
@@ -610,9 +606,9 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
 
             // 联合唯一约束：组员字段名切片来自编译期 schema（静态存储），
             // 可以安全地存进这个 ArrayList 留到第二趟用。
-            var group_sets = std.ArrayList(ManagedStringHashMap(void)).empty;
+            var group_sets = std.ArrayList(std.StringHashMapUnmanaged(void)).empty;
             defer {
-                for (group_sets.items) |*m| m.deinit();
+                for (group_sets.items) |*m| m.deinit(self.allocator);
                 group_sets.deinit(self.allocator);
             }
             var group_names = std.ArrayList([]const []const u8).empty;
@@ -623,8 +619,8 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                     const fd = schema.field(field_name) orelse continue;
                     if (!fd.constraints.unique) continue;
                     try unique_field_names.append(self.allocator, field_name);
-                    var set = ManagedStringHashMap(void).init(self.allocator);
-                    errdefer set.deinit();
+                    var set: std.StringHashMapUnmanaged(void) = .empty;
+                    errdefer set.deinit(self.allocator);
                     outer: for (self.rows.items, 0..) |row, idx| {
                         // skip rows that are being updated
                         for (matched_indices.items) |mi| {
@@ -635,7 +631,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                         // JSON key）。旧用 getFieldValue 在字段不存在时 @panic → 远程 abort。
                         const fv = query_mod.getFieldValueOpt(T, row, field_name) orelse continue;
                         const key = try fieldValuesKey(key_alloc, fv);
-                        try set.put(key, {});
+                        try set.put(self.allocator, key, {});
                     }
                     try unique_sets.append(self.allocator, set);
                 }
@@ -644,7 +640,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                     if (!groupTouched(idx.fields, updating_fields)) continue;
                     try group_names.append(self.allocator, idx.fields);
                     var set = try self.buildGroupSet(self.allocator, key_alloc, matched_indices.items, idx.fields);
-                    errdefer set.deinit(); // append OOM 时上面的 defer 看不到这个 set
+                    errdefer set.deinit(self.allocator); // append OOM 时上面的 defer 看不到这个 set
                     try group_sets.append(self.allocator, set);
                 }
             } else {
@@ -656,8 +652,8 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                 for (schema.fields) |fd| {
                     if (!fd.constraints.unique) continue;
                     try unique_field_names.append(self.allocator, fd.name);
-                    var set = ManagedStringHashMap(void).init(self.allocator);
-                    errdefer set.deinit();
+                    var set: std.StringHashMapUnmanaged(void) = .empty;
+                    errdefer set.deinit(self.allocator);
                     outer2: for (self.rows.items, 0..) |row, idx| {
                         // skip rows that are being updated
                         for (matched_indices.items) |mi| {
@@ -666,7 +662,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                         if (query_mod.isFieldNull(T, row, fd.name)) continue;
                         const fv = query_mod.getFieldValueOpt(T, row, fd.name) orelse continue;
                         const key = try fieldValuesKey(key_alloc, fv);
-                        try set.put(key, {});
+                        try set.put(self.allocator, key, {});
                     }
                     try unique_sets.append(self.allocator, set);
                 }
@@ -674,7 +670,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                     if (!idx.unique) continue;
                     try group_names.append(self.allocator, idx.fields);
                     var set = try self.buildGroupSet(self.allocator, key_alloc, matched_indices.items, idx.fields);
-                    errdefer set.deinit();
+                    errdefer set.deinit(self.allocator);
                     try group_sets.append(self.allocator, set);
                 }
             }
@@ -717,7 +713,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                     }
                     // Add the new value to the set so subsequent matched
                     // rows can't collide with this row's new value either.
-                    try unique_sets.items[ui].put(key, {});
+                    try unique_sets.items[ui].put(self.allocator, key, {});
                 }
                 // 联合唯一：整组取值不得与集合里任何一行相同。
                 for (group_names.items, 0..) |names, gi| {
@@ -726,7 +722,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                     if (group_sets.items[gi].contains(key)) {
                         return error.UniqueViolation;
                     }
-                    try group_sets.items[gi].put(key, {});
+                    try group_sets.items[gi].put(self.allocator, key, {});
                 }
                 try new_rows.append(self.allocator, updated);
             }
@@ -827,7 +823,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
             // 转移 kept 所有权——旧顺序（swap 之后再 ensureTotalCapacity）
             // 在 OOM 时触发 errdefer kept.deinit，而 buffer 已归 self.rows，
             // 造成 store 内 UAF + flush/close 双重释放。
-            try self.id_index.ensureTotalCapacity(std.math.cast(u32, self.rows.items.len - deleted_count) orelse std.math.maxInt(u32));
+            try self.id_index.ensureTotalCapacity(self.allocator, std.math.cast(u32, self.rows.items.len - deleted_count) orelse std.math.maxInt(u32));
 
             // 下面全部不可失败：现在才释放被删行的字符串。
             // （先从唯一键索引摘除——rows 下标换基前旧值还拿到，step 顺序固定。）
@@ -905,19 +901,19 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
             // （均不可失败）。旧代码先清行、销毁旧索引，再 try initUniqueMaps；
             // 后者 OOM 时行已清空但旧索引仍带陈旧键 → 后续 insert 误报重复、
             // 状态不一致。现在 OOM 时整个表保持原状。
-            var new_field_maps: []ManagedStringHashMap(u64) = &.{};
-            var new_index_maps: []ManagedStringHashMap(u64) = &.{};
+            var new_field_maps: []std.StringHashMapUnmanaged(u64) = &.{};
+            var new_index_maps: []std.StringHashMapUnmanaged(u64) = &.{};
             errdefer {
                 if (new_field_maps.len > 0) self.allocator.free(new_field_maps);
                 if (new_index_maps.len > 0) self.allocator.free(new_index_maps);
             }
             if (unique_field_count > 0) {
-                new_field_maps = try self.allocator.alloc(ManagedStringHashMap(u64), unique_field_count);
-                for (new_field_maps) |*m| m.* = .init(self.allocator);
+                new_field_maps = try self.allocator.alloc(std.StringHashMapUnmanaged(u64), unique_field_count);
+                for (new_field_maps) |*m| m.* = .empty;
             }
             if (unique_index_count > 0) {
-                new_index_maps = try self.allocator.alloc(ManagedStringHashMap(u64), unique_index_count);
-                for (new_index_maps) |*m| m.* = .init(self.allocator);
+                new_index_maps = try self.allocator.alloc(std.StringHashMapUnmanaged(u64), unique_index_count);
+                for (new_index_maps) |*m| m.* = .empty;
             }
 
             // 以下全部不可失败：释放行字符串、清行、换索引。
@@ -1131,12 +1127,12 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
         /// 初始化唯一键增量索引的 map 数组（open 调用；无唯一约束时是空数组）。
         fn initUniqueMaps(self: *Self) !void {
             if (unique_field_count > 0) {
-                self.field_key_maps = try self.allocator.alloc(ManagedStringHashMap(u64), unique_field_count);
-                for (self.field_key_maps) |*m| m.* = .init(self.allocator);
+                self.field_key_maps = try self.allocator.alloc(std.StringHashMapUnmanaged(u64), unique_field_count);
+                for (self.field_key_maps) |*m| m.* = .empty;
             }
             if (unique_index_count > 0) {
-                self.index_key_maps = try self.allocator.alloc(ManagedStringHashMap(u64), unique_index_count);
-                for (self.index_key_maps) |*m| m.* = .init(self.allocator);
+                self.index_key_maps = try self.allocator.alloc(std.StringHashMapUnmanaged(u64), unique_index_count);
+                for (self.index_key_maps) |*m| m.* = .empty;
             }
         }
 
@@ -1146,14 +1142,14 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
             for (self.field_key_maps) |*m| {
                 var it = m.keyIterator();
                 while (it.next()) |k| self.allocator.free(k.*);
-                m.deinit();
+                m.deinit(self.allocator);
             }
             self.allocator.free(self.field_key_maps);
             self.field_key_maps = &.{};
             for (self.index_key_maps) |*m| {
                 var it = m.keyIterator();
                 while (it.next()) |k| self.allocator.free(k.*);
-                m.deinit();
+                m.deinit(self.allocator);
             }
             self.allocator.free(self.index_key_maps);
             self.index_key_maps = &.{};
@@ -1173,7 +1169,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                             std.log.err("orm: {s} 唯一索引 key 分配失败（约束可能失效）", .{self.table_name});
                             return;
                         };
-                        const gop = m.getOrPut(key) catch {
+                        const gop = m.getOrPut(self.allocator, key) catch {
                             self.allocator.free(key);
                             return;
                         };
@@ -1196,7 +1192,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                             std.log.err("orm: {s} 联合唯一索引 key 分配失败（约束可能失效）", .{self.table_name});
                             return;
                         };
-                        const gop = m.getOrPut(key) catch {
+                        const gop = m.getOrPut(self.allocator, key) catch {
                             self.allocator.free(key);
                             return;
                         };
@@ -1308,7 +1304,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                         if (!query_mod.isFieldNull(T, row, f.name)) {
                             const key = try fieldValuesKey(self.allocator, query_mod.getFieldValue(T, row, f.name));
                             const m = &self.field_key_maps[@intCast(mi)];
-                            const gop = m.getOrPut(key) catch {
+                            const gop = m.getOrPut(self.allocator, key) catch {
                                 self.allocator.free(key);
                                 return error.OutOfMemory;
                             };
@@ -1327,7 +1323,7 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
                         if (!groupHasNull(row, idx.fields)) {
                             const key = try groupKey(self.allocator, row, idx.fields);
                             const m = &self.index_key_maps[@intCast(mi)];
-                            const gop = m.getOrPut(key) catch {
+                            const gop = m.getOrPut(self.allocator, key) catch {
                                 self.allocator.free(key);
                                 return error.OutOfMemory;
                             };
@@ -1347,10 +1343,10 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
         /// 都不会中途 OOM。
         fn ensureUniqueCapacityRows(self: *Self, rows: usize) !void {
             if (unique_field_count > 0) {
-                for (self.field_key_maps) |*m| try m.ensureUnusedCapacity(@intCast(rows));
+                for (self.field_key_maps) |*m| try m.ensureUnusedCapacity(self.allocator, @intCast(rows));
             }
             if (unique_index_count > 0) {
-                for (self.index_key_maps) |*m| try m.ensureUnusedCapacity(@intCast(rows));
+                for (self.index_key_maps) |*m| try m.ensureUnusedCapacity(self.allocator, @intCast(rows));
             }
         }
 
@@ -1406,16 +1402,16 @@ pub fn JsonStore(comptime T: type, comptime schema: TableSchema) type {
             key_alloc: std.mem.Allocator,
             matched: []const usize,
             names: []const []const u8,
-        ) !ManagedStringHashMap(void) {
-            var set = ManagedStringHashMap(void).init(set_alloc);
-            errdefer set.deinit();
+        ) !std.StringHashMapUnmanaged(void) {
+            var set: std.StringHashMapUnmanaged(void) = .empty;
+            errdefer set.deinit(set_alloc);
             outer: for (self.rows.items, 0..) |row, idx| {
                 for (matched) |mi| {
                     if (mi == idx) continue :outer;
                 }
                 if (groupHasNull(row, names)) continue;
                 const key = try groupKey(key_alloc, row, names);
-                try set.put(key, {});
+                try set.put(set_alloc, key, {});
             }
             return set;
         }
