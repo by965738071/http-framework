@@ -533,7 +533,7 @@ test "JsonBody: 超限 streaming body → AppError(413) 且 keep_alive=false" {
 
     try std.testing.expect(!env.res.keep_alive);
     const app_err = env.ctx.getUserData(AppError).?;
-    try std.testing.expectEqual(std.http.Status.payload_too_large, app_err.status);
+    try std.testing.expectEqual(http_app.status_413, app_err.status);
     try std.testing.expectEqualStrings("request body too large", app_err.message);
 }
 
@@ -639,7 +639,7 @@ test "jsonHandler: 超限 → AppError(413) 且 keep_alive=false" {
     const h = jsonHandler(LoginReq, BindHandlers.login, 10); // limit 10 < CL 1000
     try std.testing.expectError(error.AppError, h.dispatch(&env.ctx, &env.res));
     const ae = env.ctx.getUserData(AppError).?;
-    try std.testing.expectEqual(@as(@TypeOf(ae.status), .payload_too_large), ae.status);
+    try std.testing.expectEqual(@as(@TypeOf(ae.status), http_app.status_413), ae.status);
     try std.testing.expect(!env.res.keep_alive);
 }
 

@@ -24,6 +24,7 @@ pub const DynPipeline = @import("middleware.zig").DynPipeline;
 pub const Pipeline = @import("middleware.zig").Pipeline;
 
 pub const AppError = @import("error.zig").AppError;
+pub const status_413 = @import("error.zig").status_413;
 pub const ErrorRenderer = @import("error.zig").ErrorRenderer;
 
 pub const RequestId = @import("request_id.zig").RequestId;
@@ -50,7 +51,11 @@ pub const Arenas = @import("arena.zig").Arenas;
 pub const Services = @import("services.zig").Services;
 pub const nowMs = @import("util.zig").nowMs;
 
+pub const ManagedStringHashMap = @import("hash_map.zig").ManagedStringHashMap;
+pub const ManagedAutoHashMap = @import("hash_map.zig").ManagedAutoHashMap;
+
 const std = @import("std");
+
 test {
     std.testing.refAllDecls(@This());
 }

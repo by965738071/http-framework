@@ -16,9 +16,10 @@ const Request = http_app.Request;
 const RequestState = http_app.RequestState;
 const RequestConfig = http_app.RequestConfig;
 const Response = http_protocol.Response;
+const ManagedStringHashMap = http_app.ManagedStringHashMap;
 
 /// Session 数据（键值对存储）
-pub const SessionData = std.StringHashMap([]const u8);
+pub const SessionData = ManagedStringHashMap([]const u8);
 
 /// Session 记录
 const SessionRecord = struct {
@@ -52,7 +53,7 @@ pub const SessionManager = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     config: SessionConfig,
-    sessions: std.StringHashMap(SessionRecord),
+    sessions: ManagedStringHashMap(SessionRecord),
     mutex: std.Io.Mutex = .init,
     last_cleanup: i96 = 0,
 
@@ -63,7 +64,7 @@ pub const SessionManager = struct {
             .allocator = allocator,
             .io = io,
             .config = config,
-            .sessions = std.StringHashMap(SessionRecord).init(allocator),
+            .sessions = ManagedStringHashMap(SessionRecord).init(allocator),
         };
     }
 

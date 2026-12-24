@@ -14,6 +14,7 @@ const http_protocol_mod = @import("http_protocol");
 
 pub const http_protocol = http_protocol_mod;
 pub const http_app = http_app_mod;
+pub const status_413 = http_app_mod.status_413;
 
 pub const Context = http_app_mod.Context;
 pub const Response = http_protocol_mod.Response;

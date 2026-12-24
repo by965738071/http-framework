@@ -14,6 +14,15 @@ const http_compress = @import("http_compress");
 const http_protocol = @import("http_protocol");
 const Response = http_protocol.Response;
 
+
+
+
+
+
+
+
+
+
 /// 最大允许整体读入内存的文件大小（超过此大小则流式响应）
 const MAX_BUFFERED_SIZE = 1 * 1024 * 1024; // 1 MB
 
@@ -676,8 +685,9 @@ fn getContentType(path: []const u8) []const u8 {
     // 小写化后比较（大小写不敏感：PHOTO.JPG 也能识别）。
     var buf: [16]u8 = undefined;
     if (ext_raw.len == 0 or ext_raw.len > buf.len) return "application/octet-stream";
-    std.ascii.lowerString(buf[0..ext_raw.len], ext_raw);
+    // std.ascii.lowerString 原地小写化并返回 void（旧快照返回 []u8）。
     const ext = buf[0..ext_raw.len];
+    std.ascii.lowerString(ext, ext_raw);
     const type_map = .{
         .{ ".html", "text/html; charset=utf-8" },
         .{ ".htm", "text/html; charset=utf-8" },

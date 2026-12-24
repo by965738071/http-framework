@@ -8,13 +8,13 @@
 //! 修复 bug.md Part 2 P0：旧代码用 mem.eql 比对 token — 时序侧信道。
 
 const std = @import("std");
+const http = std.http;
+
 const root = @import("root.zig");
 const Context = root.Context;
 const Response = root.Response;
 const Next = root.Next;
 const constantTimeEql = root.constantTimeEql;
-
-const http = std.http;
 
 /// 为了从表单体里取 CSRF token 而允许缓冲的最大 body 字节数。
 /// token 本身只有几十字节，但表单里还有其它字段；64KB 对普通表单足够，
@@ -95,7 +95,7 @@ pub const CsrfMiddleware = struct {
                 // 而非「token 缺失」——分开报错，日志才能区分「攻击者灌大 body」与
                 // 「正常表单忘带 token」两种 4xx。
                 if (err == error.BodyTooLarge) {
-                    _ = res.statusCode(.payload_too_large);
+                    _ = res.statusCode(root.status_413);
                     try res.text("CSRF form body too large");
                     return;
                 }

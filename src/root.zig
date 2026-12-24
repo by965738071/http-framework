@@ -50,6 +50,7 @@ pub const Next = http_app.Next;
 pub const DynPipeline = http_app.DynPipeline;
 pub const Pipeline = http_app.Pipeline;
 pub const AppError = http_app.AppError;
+pub const status_413 = http_app.status_413;
 pub const ErrorRenderer = http_app.ErrorRenderer;
 pub const RequestId = http_app.RequestId;
 pub const RequestIdMiddleware = http_app.RequestIdMiddleware;

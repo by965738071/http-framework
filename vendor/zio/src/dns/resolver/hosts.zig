@@ -63,7 +63,8 @@ pub const Hosts = struct {
 
                 var lower_buf: [254]u8 = undefined;
                 if (name.len > lower_buf.len) continue;
-                const lower = std.ascii.lowerString(&lower_buf, name);
+                std.ascii.lowerString(&lower_buf, name);
+                const lower = lower_buf[0..name.len];
                 const gop = try hosts.by_name.getOrPut(allocator, lower);
                 if (!gop.found_existing) {
                     gop.key_ptr.* = try allocator.dupe(u8, lower);
@@ -85,7 +86,8 @@ pub const Hosts = struct {
     pub fn lookupByName(self: *const Hosts, name: []const u8) ?Entry {
         var buf: [254]u8 = undefined;
         if (name.len > buf.len) return null;
-        const lower = std.ascii.lowerString(&buf, name);
+        std.ascii.lowerString(&buf, name);
+        const lower = buf[0..name.len];
         return self.by_name.get(lower);
     }
 };

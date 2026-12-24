@@ -2750,7 +2750,14 @@ fn recvMsgErrToReceiveErr(err: ev.NetRecvMsg.Error) Io.net.Socket.ReceiveError {
         error.SystemFdQuotaExceeded => error.SystemFdQuotaExceeded,
         // On datagram sockets, an ICMP "port unreachable" response to a prior
         // send is surfaced as ECONNREFUSED on the next receive.
-        error.ConnectionRefused => error.PortUnreachable,
+        // Zig 0.18-dev.1936 removed `ReceiveError.PortUnreachable` in favor of
+        // `ConnectionRefused` for this case; detect at comptime to stay compatible
+        // with both older and newer std snapshots.
+        error.ConnectionRefused => if (comptime std.mem.indexOf(
+            u8,
+            @typeName(Io.net.Socket.ReceiveError),
+            "PortUnreachable",
+        ) != null) error.PortUnreachable else error.ConnectionRefused,
         error.Canceled => error.Canceled,
         error.WouldBlock,
         error.FileDescriptorNotASocket,

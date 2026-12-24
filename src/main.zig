@@ -178,7 +178,7 @@ fn loginHandler(ctx: *framework.Context, res: *framework.Response) !void {
     const raw = ctx.readBody(1 << 20) catch |err| switch (err) {
         error.BodyTooLarge => {
             res.keep_alive = false;
-            return ctx.failWith(.{ .status = .payload_too_large, .message = "request body too large" });
+            return ctx.failWith(.{ .status = framework.status_413, .message = "request body too large" });
         },
         else => return err, // OutOfMemory 等继续向上传播，由连接层统一 500
     };
@@ -213,7 +213,7 @@ fn uploadHandler(ctx: *framework.Context, res: *framework.Response) !void {
             // chunked 超限只能在读了半截后发现，std 不会排空残留 body：
             // 413 后必须关连接，否则残余字节会被当成下一个请求（走私面）。
             res.keep_alive = false;
-            return ctx.failWith(.{ .status = .payload_too_large, .message = "upload too large (max 10MB)" });
+            return ctx.failWith(.{ .status = framework.status_413, .message = "upload too large (max 10MB)" });
         },
         else => return err, // OutOfMemory 等继续向上传播，由连接层统一 500
     };

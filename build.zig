@@ -181,11 +181,14 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // Addon: http_orm — JSON 文件存储 ORM（零外部依赖，作为独立 addon 挂在伞形模块下）
+    // Addon: http_orm — JSON 文件存储 ORM（作为独立 addon 挂在伞形模块下）
     const http_orm = b.addModule("http_orm", .{
         .root_source_file = b.path("src/http_orm/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "http_app", .module = http_app },
+        },
     });
 
     // Addon: http_websocket — WebSocket (RFC 6455) 握手 + 帧编解码 + 连接 API

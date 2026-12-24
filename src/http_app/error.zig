@@ -6,11 +6,17 @@
 
 const std = @import("std");
 const http = std.http;
+
 const Response = @import("http_protocol").Response;
+
 const Context = @import("context.zig").Context;
 const Handler = @import("handler.zig").Handler;
-const Next = @import("middleware.zig").Next;
 const Middleware = @import("middleware.zig").Middleware;
+const Next = @import("middleware.zig").Next;
+
+/// HTTP 413。Zig 0.18-dev.1936 把 `std.http.Status.payload_too_large` 改名为
+/// `content_too_large`；按数值构造，跨 zig 快照稳定。
+pub const status_413: http.Status = @fromBackingInt(@intCast(413));
 
 pub const AppError = struct {
     status: http.Status,
@@ -38,7 +44,7 @@ pub const AppError = struct {
     }
 
     pub fn payloadTooLarge(msg: []const u8) AppError {
-        return .{ .status = .payload_too_large, .message = msg };
+        return .{ .status = status_413, .message = msg };
     }
 
     pub fn tooManyRequests(msg: []const u8) AppError {
@@ -200,7 +206,7 @@ test "AppError factories produce correct status codes" {
     try std.testing.expectEqual(http.Status.unauthorized, AppError.unauthorized("x").status);
     try std.testing.expectEqual(http.Status.forbidden, AppError.forbidden("x").status);
     try std.testing.expectEqual(http.Status.conflict, AppError.conflict("x").status);
-    try std.testing.expectEqual(http.Status.payload_too_large, AppError.payloadTooLarge("x").status);
+    try std.testing.expectEqual(status_413, AppError.payloadTooLarge("x").status);
     try std.testing.expectEqual(http.Status.too_many_requests, AppError.tooManyRequests("x").status);
     try std.testing.expectEqual(http.Status.internal_server_error, AppError.internal("x").status);
     try std.testing.expectEqual(http.Status.not_implemented, AppError.notImplemented("x").status);
